@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Put, Query } from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import { ShiftPatternsService } from './shift-patterns.service';
 import { CreateShiftPatternDto } from './dto/create-shift-pattern.dto';
@@ -6,7 +6,8 @@ import { AssignPatternToTeamDto, AssignPatternToUserDto } from './dto/assign-pat
 import { GenerateShiftsDto } from './dto/generate-shifts.dto';
 import { SmartGenerateShiftPatternDto } from './dto/smart-generate.dto';
 import { SmartGenerateMilkingDto } from './dto/smart-generate-milking.dto';
-import { EnableMilkingRoutineDto, MilkingRosterDto } from './dto/milking-roster.dto';
+import { EnableMilkingRoutineDto, MilkingRosterDto, UpdateMilkingRoutineDto } from './dto/milking-roster.dto';
+import { AuthenticatedUser, CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 
 @Roles(UserRole.ADMIN, UserRole.HR)
@@ -60,6 +61,17 @@ export class ShiftPatternsController {
   @Post('milking-routines/:id/enable')
   enableMilkingRoutine(@Query('companyId') companyId: string, @Param('id') id: string, @Body() dto: EnableMilkingRoutineDto) {
     return this.shiftPatternsService.enableMilkingRoutine(companyId, id, dto.startDate);
+  }
+
+  /** Edita una rutina; si es la vigente, el cambio rige desde `effectiveDate`. */
+  @Put('milking-routines/:id')
+  updateMilkingRoutine(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query('companyId') companyId: string,
+    @Param('id') id: string,
+    @Body() dto: UpdateMilkingRoutineDto,
+  ) {
+    return this.shiftPatternsService.updateMilkingRoutine(companyId, id, dto, user.id);
   }
 
   /** Borra una rutina que solo esta guardada. */

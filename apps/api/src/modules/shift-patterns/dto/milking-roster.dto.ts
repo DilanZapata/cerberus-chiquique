@@ -1,5 +1,6 @@
 import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
   ArrayMinSize,
   IsArray,
   IsBoolean,
@@ -88,4 +89,64 @@ export class EnableMilkingRoutineDto {
   /** Lunes desde el que la rutina pasa a ser el horario de sus trabajadores. */
   @IsDateString()
   startDate!: string;
+}
+
+export class MilkingGridWorkerDto {
+  @IsUUID()
+  userId!: string;
+
+  @IsIn(MILKING_ROSTER_ROLES)
+  role!: (typeof MILKING_ROSTER_ROLES)[number];
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(9)
+  homeStation?: number;
+
+  /** 14 casillas (semana A + semana B): '-', 'O1', 'V2', 'o1'... */
+  @IsArray()
+  @ArrayMinSize(14)
+  @ArrayMaxSize(14)
+  @IsString({ each: true })
+  days!: string[];
+}
+
+/** Edicion a mano de una rutina ya guardada. */
+export class UpdateMilkingRoutineDto {
+  @IsOptional()
+  @IsString()
+  name?: string;
+
+  @IsArray()
+  @ArrayMinSize(1)
+  @ValidateNested({ each: true })
+  @Type(() => MilkingGridWorkerDto)
+  workers!: MilkingGridWorkerDto[];
+
+  @IsOptional()
+  @Matches(HHMM)
+  morningStart?: string;
+
+  @IsOptional()
+  @Matches(HHMM)
+  morningEnd?: string;
+
+  @IsOptional()
+  @Matches(HHMM)
+  eveningStart?: string;
+
+  @IsOptional()
+  @Matches(HHMM)
+  eveningEnd?: string;
+
+  /** Solo para la rutina vigente: desde que dia rige el cambio. */
+  @IsOptional()
+  @IsDateString()
+  effectiveDate?: string;
+
+  /** Guardar aunque queden puestos sin cubrir. */
+  @IsOptional()
+  @IsBoolean()
+  acceptGaps?: boolean;
 }

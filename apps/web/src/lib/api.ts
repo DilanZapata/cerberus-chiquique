@@ -414,6 +414,8 @@ export interface MilkingRosterView {
   gaps: MilkingRosterGap[];
   vaqueriaCoversByOrdenadores: number;
   warnings: string[];
+  /** true si la planilla fue editada a mano. */
+  edited?: boolean;
 }
 
 export interface MilkingRosterResult extends MilkingRosterView {
@@ -469,6 +471,23 @@ export function enableMilkingRoutine(
     method: 'POST',
     body: JSON.stringify({ startDate }),
   });
+}
+
+/** Edita una rutina. `days`: 14 casillas ('-', 'O1', 'V2', 'o1'). Si es la vigente, rige desde `effectiveDate`. */
+export function updateMilkingRoutine(
+  companyId: string,
+  routineId: string,
+  body: {
+    workers: Array<{ userId: string; role: MilkingRosterRole; homeStation?: number; days: string[] }>;
+    morningStart?: string;
+    morningEnd?: string;
+    eveningStart?: string;
+    eveningEnd?: string;
+    effectiveDate?: string;
+    acceptGaps?: boolean;
+  },
+): Promise<{ saved: boolean; gaps: MilkingRosterGap[]; effectiveDate: string | null; shiftsGenerated: number; leftWithoutRoutine: string[] }> {
+  return apiJson(`/shift-patterns/milking-routines/${routineId}?companyId=${companyId}`, { method: 'PUT', body: JSON.stringify(body) });
 }
 
 export function deleteMilkingRoutine(companyId: string, routineId: string): Promise<{ deleted: boolean }> {

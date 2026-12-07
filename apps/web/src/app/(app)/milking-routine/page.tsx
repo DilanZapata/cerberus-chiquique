@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Milk, AlertTriangle, CheckCircle2, Eye, Save, Power, Trash2, ChevronDown, ChevronUp } from 'lucide-react';
+import { Milk, AlertTriangle, CheckCircle2, Eye, Save, Power, Trash2, ChevronDown, ChevronUp, Pencil, Plus, X } from 'lucide-react';
 import {
   Employee,
   MilkingRosterCell,
@@ -14,6 +14,7 @@ import {
   getEmployees,
   getMilkingRoutines,
   milkingRoster,
+  updateMilkingRoutine,
 } from '@/lib/api';
 import { getCompanyId } from '@/lib/auth';
 import { PageHeader } from '@/components/ui/PageHeader';
@@ -96,14 +97,27 @@ function cellHours(cell: MilkingRosterCell): number {
 
 type RosterWorker = MilkingRosterView['workers'][number];
 
-/** Orden de la planilla: por ordeño (ordeñadores y luego su vaquero) y los comodines al final. */
+/** Orden de la planilla, como la hoja de la finca: primero el Ordeño 2 (sus ordeñadores y su vaquero), luego el 1, y los comodines al final. */
 function sheetOrder(workers: RosterWorker[]): RosterWorker[] {
-  const rank = (w: RosterWorker) => (w.role === 'COMODIN' ? 1e6 : (w.homeStation ?? 0) * 10 + (w.role === 'VAQUERO' ? 1 : 0));
+  const rank = (w: RosterWorker) => (w.role === 'COMODIN' ? 1e6 : -(w.homeStation ?? 0) * 10 + (w.role === 'VAQUERO' ? 1 : 0));
   return workers.map((w, i) => ({ w, i })).sort((a, b) => rank(a.w) - rank(b.w) || a.i - b.i).map((x) => x.w);
 }
 
-function locationLabel(worker: RosterWorker, stationsCount: number): string {
-  if (worker.role === 'COMODIN') return 'COMODÍN';
+/** "Vaquería 4 días y ordeño 1 día": lo que hace el comodin en la semana A (jornadas completas). */
+function comodinLabel(weekCodes: string[]): string {
+  const vaqueria = weekCodes.filter((c) => c.startsWith('V')).length;
+  const ordeno = weekCodes.filter((c) => c.startsWith('O')).length;
+  const days = (n: number) => `${n} día${n === 1 ? '' : 's'}`;
+  return `Vaquería ${days(vaqueria)} y ordeño ${days(ordeno)}`;
+}
+
+function cellCode(cell: MilkingRosterCell): string {
+  if (cell.kind === 'DESCANSO' || cell.station === null) return '-';
+  return `${cell.kind === 'CORTO' ? 'o' : cell.post === 'VAQUERIA' ? 'V' : 'O'}${cell.station + 1}`;
+}
+
+function locationLabel(worker: RosterWorker, stationsCount: number, weekCodes?: string[]): string {
+  if (worker.role === 'COMODIN') return weekCodes ? comodinLabel(weekCodes) : 'COMODÍN';
   const number = stationsCount > 1 ? ` ${(worker.homeStation ?? 0) + 1}` : '';
   return worker.role === 'VAQUERO' ? `Vaquería${number}` : `ORDEÑO${number}`;
 }
@@ -255,7 +269,14 @@ export default function MilkingRoutinePage() {
       )}
 
       {routines.map((routine) => (
-        <RoutineCard key={routine.id} routine={routine} routines={routines} companyId={companyId} onChanged={() => reloadRoutines(companyId)} />
+        <RoutineCard
+          key={routine.id}
+          routine={routine}
+          routines={routines}
+          employees={employees}
+          companyId={companyId}
+          onChanged={() => reloadRoutines(companyId)}
+        />
       ))}
 
       <Card className="p-6">
@@ -503,11 +524,13 @@ const STATUS_STYLES: Record<MilkingRoutine['status'], { label: string; className
 function RoutineCard({
   routine,
   routines,
+  employees,
   companyId,
   onChanged,
 }: {
   routine: MilkingRoutine;
   routines: MilkingRoutine[];
+  employees: Employee[];
   companyId: string;
   onChanged: () => Promise<unknown>;
 }) {
@@ -517,6 +540,7 @@ function RoutineCard({
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
 
   const status = STATUS_STYLES[routine.status];
   const startIsMonday = Boolean(startDate) && parseDay(startDate).getDay() === 1;
@@ -580,12 +604,28 @@ function RoutineCard({
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="secondary" onClick={() => setOpen((v) => !v)}>
+          <Button variant="secondary" onClick={() => setOpen((v) => !v)} disabled={editing}>
             {open ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
             {open ? 'Ocultar planilla' : 'Ver planilla'}
           </Button>
+          <Button
+            variant="secondary"
+            disabled={editing}
+            onClick={() => {
+              setPanel(null);
+              setNotice(null);
+              setEditing(true);
+              setOpen(true);
+            }}
+          >
+            <Pencil size={16} />
+            Editar
+          </Button>
           {routine.status !== 'VIGENTE' && (
-            <Button disabled={routine.unavailableWorkers.length > 0 || !routine.feasible} onClick={() => setPanel(panel === 'enable' ? null : 'enable')}>
+            <Button
+              disabled={editing || routine.unavailableWorkers.length > 0 || (!routine.feasible && !routine.edited)}
+              onClick={() => setPanel(panel === 'enable' ? null : 'enable')}
+            >
               <Power size={16} />
               Habilitar
             </Button>
@@ -673,11 +713,25 @@ function RoutineCard({
         </div>
       )}
 
-      {open && (
-        <>
-          {!routine.feasible && <RosterStatus view={routine} />}
-          <RosterSheet view={routine} />
-        </>
+      {editing ? (
+        <RosterEditor
+          routine={routine}
+          employees={employees}
+          companyId={companyId}
+          onCancel={() => setEditing(false)}
+          onSaved={async (message) => {
+            await onChanged();
+            setEditing(false);
+            setNotice(message);
+          }}
+        />
+      ) : (
+        open && (
+          <>
+            {!routine.feasible && <RosterStatus view={routine} />}
+            <RosterSheet view={routine} />
+          </>
+        )
       )}
     </Card>
   );
@@ -778,7 +832,9 @@ function RosterSheet({ view }: { view: MilkingRosterView }) {
                 <tbody>
                   {workers.map((worker) => (
                     <tr key={worker.userId}>
-                      <td className="border border-neutral-500 bg-white px-1.5 py-1.5 text-left font-bold">{locationLabel(worker, view.stationsCount)}</td>
+                      <td className="border border-neutral-500 bg-white px-1.5 py-1.5 text-left font-bold">
+                        {locationLabel(worker, view.stationsCount, view.days.slice(0, 7).map((d) => cellCode(cellOf(d.dayOffset, worker.userId))))}
+                      </td>
                       <td className={`${cellClass} bg-white uppercase`}>{worker.fullName}</td>
                       {days.map((day) => {
                         const cell = cellOf(day.dayOffset, worker.userId);
@@ -813,6 +869,364 @@ function RosterSheet({ view }: { view: MilkingRosterView }) {
           </div>
         );
       })}
+    </div>
+  );
+}
+
+interface EditorRow {
+  key: string;
+  userId: string;
+  role: MilkingRosterRole;
+  homeStation: number;
+  days: string[];
+}
+
+let rowSeq = 0;
+
+function rowsFrom(routine: MilkingRoutine): EditorRow[] {
+  return sheetOrder(routine.workers).map((w) => ({
+    key: `r${++rowSeq}`,
+    userId: w.userId,
+    role: w.role,
+    homeStation: w.homeStation ?? 0,
+    days: routine.days.map((d) => cellCode(d.cells.find((c) => c.userId === w.userId)!)),
+  }));
+}
+
+function codeColor(code: string): string {
+  if (code === '-') return '#ffffff';
+  if (code.startsWith('o')) return SHORT_DAY_COLOR;
+  return STATION_COLORS[(Number(code.slice(1)) - 1) % STATION_COLORS.length];
+}
+
+const codeHours = (code: string) => (code === '-' ? 0 : code.startsWith('o') ? 4 : 8);
+
+/** La planilla editable: se cambia casilla por casilla, la persona y su ubicacion, como en la hoja. */
+function RosterEditor({
+  routine,
+  employees,
+  companyId,
+  onCancel,
+  onSaved,
+}: {
+  routine: MilkingRoutine;
+  employees: Employee[];
+  companyId: string;
+  onCancel: () => void;
+  onSaved: (message: string) => Promise<void>;
+}) {
+  const active = routine.status === 'VIGENTE';
+  const today = toKey(new Date());
+  const [rows, setRows] = useState<EditorRow[]>(() => rowsFrom(routine));
+  const [effectiveDate, setEffectiveDate] = useState(() => addDays(today, 1));
+  const [morningStart, setMorningStart] = useState(routine.morningStart);
+  const [morningEnd, setMorningEnd] = useState(routine.morningEnd);
+  const [eveningStart, setEveningStart] = useState(routine.eveningStart);
+  const [eveningEnd, setEveningEnd] = useState(routine.eveningEnd);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [askGaps, setAskGaps] = useState(false);
+
+  const stations = Array.from({ length: routine.stationsCount }, (_, s) => s);
+  const people = employees.filter((e) => e.isActive);
+  const nameOf = (userId: string) => people.find((e) => e.id === userId)?.fullName ?? routine.workers.find((w) => w.userId === userId)?.fullName ?? '';
+
+  function patch(key: string, changes: Partial<EditorRow>) {
+    setAskGaps(false);
+    setError(null);
+    setRows((prev) => prev.map((row) => (row.key === key ? { ...row, ...changes } : row)));
+  }
+
+  function setDay(key: string, index: number, code: string) {
+    setAskGaps(false);
+    setError(null);
+    setRows((prev) => prev.map((row) => (row.key === key ? { ...row, days: row.days.map((d, i) => (i === index ? code : d)) } : row)));
+  }
+
+  function setLocation(row: EditorRow, value: string) {
+    if (value === 'C') patch(row.key, { role: 'COMODIN' });
+    else if (value.startsWith('V')) patch(row.key, { role: 'VAQUERO', homeStation: Number(value.slice(1)) });
+    else patch(row.key, { role: row.role === 'RELEVO' ? 'RELEVO' : 'ORDENADOR', homeStation: Number(value.slice(1)) });
+  }
+
+  const locationValue = (row: EditorRow) => (row.role === 'COMODIN' ? 'C' : `${row.role === 'VAQUERO' ? 'V' : 'O'}${row.homeStation}`);
+
+  // ---- revision en vivo ----
+  const coverage = (dayIndex: number, station: number) => ({
+    ordenadores: rows.filter((r) => r.days[dayIndex] === `O${station + 1}`).length,
+    vaqueros: rows.filter((r) => r.days[dayIndex] === `V${station + 1}`).length,
+    medias: rows.filter((r) => r.days[dayIndex] === `o${station + 1}`).length,
+  });
+  const gaps = Array.from({ length: 14 }, (_, dayIndex) =>
+    stations.flatMap((station) => {
+      const c = coverage(dayIndex, station);
+      const where = `${cycleWeekday(dayIndex)} de la semana ${dayIndex < 7 ? 'A' : 'B'}`;
+      return [
+        ...(c.ordenadores < 2 ? [`${where}: al Ordeño ${station + 1} le falta(n) ${2 - c.ordenadores} ordeñador(es).`] : []),
+        ...(c.vaqueros < 1 ? [`${where}: la Vaquería ${station + 1} queda sin vaquero.`] : []),
+      ];
+    }),
+  ).flat();
+  const chosen = rows.map((r) => r.userId).filter(Boolean);
+  const repeated = chosen.length !== new Set(chosen).size;
+  const missingPerson = rows.some((r) => !r.userId);
+  const overHours = rows.filter((r) => r.userId && r.days.reduce((sum, d) => sum + codeHours(d), 0) > 84);
+
+  async function save(acceptGaps: boolean) {
+    if (gaps.length > 0 && !acceptGaps) {
+      setAskGaps(true);
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const done = await updateMilkingRoutine(companyId, routine.id, {
+        workers: rows.map((r) => ({ userId: r.userId, role: r.role, homeStation: r.role === 'COMODIN' ? undefined : r.homeStation, days: r.days })),
+        morningStart,
+        morningEnd,
+        eveningStart,
+        eveningEnd,
+        effectiveDate: active ? effectiveDate : undefined,
+        acceptGaps,
+      });
+      if (!done.saved) {
+        setAskGaps(true);
+        return;
+      }
+      const left = done.leftWithoutRoutine.length ? ` Quedan sin rutina y hay que asignarles horario: ${done.leftWithoutRoutine.join(', ')}.` : '';
+      await onSaved(
+        done.effectiveDate
+          ? `Cambios guardados. Rigen desde el ${longDate(done.effectiveDate)}; los días anteriores quedan como estaban.${left}`
+          : 'Cambios guardados.',
+      );
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const head = 'border border-neutral-500 bg-white px-1 py-2 text-center text-[11px] font-bold uppercase';
+  const selectClass = 'w-full rounded border-0 bg-transparent px-0.5 py-1 text-[11px] font-semibold text-neutral-900 focus:outline focus:outline-2 focus:outline-brand-400';
+
+  return (
+    <div className="mt-4">
+      <p className="rounded-lg bg-surface-page p-3 text-sm text-ink-secondary">
+        Cambia lo que necesites: toca una casilla para escoger descanso, 8 horas o media jornada y dónde. En la semana A también puedes cambiar la
+        persona y su ubicación. El cambio se repite cada 14 días.
+      </p>
+
+      {[0, 1].map((week) => (
+        <div key={week} className="mt-4">
+          <div className="mb-1 text-sm font-semibold text-ink">SEMANA {week === 0 ? 'A' : 'B'}</div>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[860px] table-fixed border-collapse border-2 border-neutral-900 text-neutral-900">
+              <colgroup>
+                <col style={{ width: '13%' }} />
+                <col style={{ width: '18%' }} />
+                {Array.from({ length: 7 }, (_, d) => (
+                  <col key={d} />
+                ))}
+                <col style={{ width: '5%' }} />
+              </colgroup>
+              <thead>
+                <tr className="border-b-2 border-neutral-900">
+                  <th className={head}>Ubicación</th>
+                  <th className={head}>Nombre</th>
+                  {Array.from({ length: 7 }, (_, d) => (
+                    <th key={d} className={head}>
+                      {cycleWeekday(d)}
+                    </th>
+                  ))}
+                  <th className={head}>Horas</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row) => (
+                  <tr key={row.key}>
+                    <td className="border border-neutral-500 bg-white px-1 py-1 text-[11px] font-bold">
+                      {week === 0 ? (
+                        <select aria-label={`Ubicación de ${nameOf(row.userId) || 'la fila nueva'}`} value={locationValue(row)} onChange={(e) => setLocation(row, e.target.value)} className={selectClass}>
+                          {stations.map((s) => (
+                            <option key={`O${s}`} value={`O${s}`}>
+                              ORDEÑO {s + 1}
+                            </option>
+                          ))}
+                          {stations.map((s) => (
+                            <option key={`V${s}`} value={`V${s}`}>
+                              Vaquería {s + 1}
+                            </option>
+                          ))}
+                          <option value="C">Comodín</option>
+                        </select>
+                      ) : row.role === 'COMODIN' ? (
+                        'Comodín'
+                      ) : (
+                        `${row.role === 'VAQUERO' ? 'Vaquería' : 'ORDEÑO'} ${row.homeStation + 1}`
+                      )}
+                    </td>
+                    <td className="border border-neutral-500 bg-white px-1 py-1 text-[11px] uppercase">
+                      {week === 0 ? (
+                        <div className="flex items-center gap-1">
+                          <select aria-label="Persona de la fila" value={row.userId} onChange={(e) => patch(row.key, { userId: e.target.value })} className={selectClass}>
+                            <option value="">Escoge una persona</option>
+                            {people.map((e) => (
+                              <option key={e.id} value={e.id} disabled={e.id !== row.userId && chosen.includes(e.id)}>
+                                {e.fullName}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            aria-label={`Quitar a ${nameOf(row.userId) || 'esta fila'}`}
+                            title="Quitar de la rutina"
+                            onClick={() => {
+                              setAskGaps(false);
+                              setRows((prev) => prev.filter((r) => r.key !== row.key));
+                            }}
+                            className="shrink-0 rounded p-1 text-ink-muted hover:bg-red-50 hover:text-red-700"
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="text-center">{nameOf(row.userId)}</div>
+                      )}
+                    </td>
+                    {Array.from({ length: 7 }, (_, d) => {
+                      const index = week * 7 + d;
+                      return (
+                        <td key={d} className="border border-neutral-500 px-0.5 py-0.5" style={{ backgroundColor: codeColor(row.days[index]) }}>
+                          <select
+                            aria-label={`${nameOf(row.userId) || 'Fila nueva'}, ${cycleWeekday(index)} semana ${week === 0 ? 'A' : 'B'}`}
+                            value={row.days[index]}
+                            onChange={(e) => setDay(row.key, index, e.target.value)}
+                            className={`${selectClass} text-center`}
+                          >
+                            <option value="-">DESCANSO</option>
+                            {stations.map((s) => (
+                              <option key={`O${s}`} value={`O${s + 1}`}>
+                                8 ORD {s + 1}
+                              </option>
+                            ))}
+                            {stations.map((s) => (
+                              <option key={`V${s}`} value={`V${s + 1}`}>
+                                8 VAQ {s + 1}
+                              </option>
+                            ))}
+                            {stations.map((s) => (
+                              <option key={`o${s}`} value={`o${s + 1}`}>
+                                4 ORD {s + 1}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                      );
+                    })}
+                    <td className="border border-neutral-500 bg-white text-center text-[11px] font-bold tabular-nums">
+                      {row.days.slice(week * 7, week * 7 + 7).reduce((sum, c) => sum + codeHours(c), 0)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot className="bg-surface-page text-[11px] text-ink-secondary">
+                {stations.map((station) => (
+                  <tr key={station}>
+                    <td colSpan={2} className="border border-neutral-500 px-2 py-1 font-semibold">
+                      Ordeño {station + 1}: ordeñadores + vaquero
+                    </td>
+                    {Array.from({ length: 7 }, (_, d) => {
+                      const c = coverage(week * 7 + d, station);
+                      const short = c.ordenadores < 2 || c.vaqueros < 1;
+                      return (
+                        <td key={d} className={`border border-neutral-500 py-1 text-center tabular-nums ${short ? 'bg-red-100 font-bold text-red-800' : ''}`}>
+                          {c.ordenadores}
+                          {c.medias > 0 && ` +${c.medias}½`} + {c.vaqueros}
+                          {short && ' ⚠'}
+                        </td>
+                      );
+                    })}
+                    <td className="border border-neutral-500" />
+                  </tr>
+                ))}
+              </tfoot>
+            </table>
+          </div>
+        </div>
+      ))}
+
+      <Button
+        variant="secondary"
+        className="mt-3"
+        onClick={() =>
+          setRows((prev) => [...prev, { key: `r${++rowSeq}`, userId: '', role: 'COMODIN', homeStation: 0, days: Array(14).fill('-') }])
+        }
+      >
+        <Plus size={16} />
+        Agregar persona
+      </Button>
+
+      <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+        {[
+          ['Ordeño mañana desde', morningStart, setMorningStart],
+          ['Ordeño mañana hasta', morningEnd, setMorningEnd],
+          ['Ordeño tarde desde', eveningStart, setEveningStart],
+          ['Ordeño tarde hasta', eveningEnd, setEveningEnd],
+        ].map(([label, value, setter]) => (
+          <label key={label as string} className={labelClass}>
+            {label as string}
+            <input type="time" value={value as string} onChange={(e) => (setter as (v: string) => void)(e.target.value)} className={`mt-1 w-full ${inputClass}`} />
+          </label>
+        ))}
+      </div>
+
+      {active && (
+        <div className="mt-4">
+          <label className={labelClass} htmlFor={`from-${routine.id}`}>
+            El cambio rige desde
+          </label>
+          <input id={`from-${routine.id}`} type="date" min={today} value={effectiveDate} onChange={(e) => setEffectiveDate(e.target.value)} className={`mt-1 ${inputClass}`} />
+          <p className="mt-1 text-xs text-ink-muted">Los días anteriores a esa fecha quedan como estaban.</p>
+        </div>
+      )}
+
+      {overHours.length > 0 && (
+        <p className="mt-3 rounded-lg bg-amber-50 p-2 text-sm text-amber-900">
+          Pasan de 84 horas en las dos semanas (42 en promedio), y lo que sobre saldrá como hora extra: {overHours.map((r) => nameOf(r.userId)).join(', ')}.
+        </p>
+      )}
+      {repeated && <p className="mt-3 rounded-lg bg-red-50 p-2 text-sm text-red-700">Hay una persona repetida.</p>}
+      {missingPerson && <p className="mt-3 rounded-lg bg-amber-50 p-2 text-sm text-amber-900">Hay una fila sin persona: escógela o quita la fila.</p>}
+      {error && <p className="mt-3 rounded-lg bg-red-50 p-2 text-sm text-red-700">{error}</p>}
+
+      {askGaps && gaps.length > 0 && (
+        <div className="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+          <div className="font-semibold">Quedan {gaps.length} puesto(s) sin cubrir:</div>
+          <ul className="mt-1 max-h-32 list-disc overflow-y-auto pl-5">
+            {gaps.map((gap) => (
+              <li key={gap}>{gap}</li>
+            ))}
+          </ul>
+          <div className="mt-2 flex gap-2">
+            <Button disabled={saving} onClick={() => save(true)}>
+              {saving ? 'Guardando...' : 'Guardar así de todas formas'}
+            </Button>
+            <Button variant="secondary" disabled={saving} onClick={() => setAskGaps(false)}>
+              Seguir editando
+            </Button>
+          </div>
+        </div>
+      )}
+
+      <div className="mt-4 flex flex-wrap gap-2">
+        <Button disabled={saving || repeated || missingPerson || rows.length === 0 || (active && !effectiveDate) || (askGaps && gaps.length > 0)} onClick={() => save(false)}>
+          <Save size={16} />
+          {saving ? 'Guardando...' : 'Guardar cambios'}
+        </Button>
+        <Button variant="secondary" disabled={saving} onClick={onCancel}>
+          Cancelar
+        </Button>
+      </div>
     </div>
   );
 }

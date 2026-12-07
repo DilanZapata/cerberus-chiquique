@@ -15,7 +15,7 @@ import { CreateShiftPatternDto } from './dto/create-shift-pattern.dto';
 import { AssignPatternToTeamDto, AssignPatternToUserDto } from './dto/assign-pattern.dto';
 import { SmartGenerateShiftPatternDto } from './dto/smart-generate.dto';
 import { SmartGenerateMilkingDto } from './dto/smart-generate-milking.dto';
-import { MilkingRosterDto } from './dto/milking-roster.dto';
+import { MilkingRosterDto, UpdateMilkingRoutineDto } from './dto/milking-roster.dto';
 
 const ROLE_LABELS: Record<string, string> = {
   ORDENADOR: 'Ordeñador',
@@ -40,6 +40,27 @@ interface MilkingRoutineConfig {
   morningEnd: string;
   eveningStart: string;
   eveningEnd: string;
+  /**
+   * Planilla editada a mano: por persona, 14 codigos (semana A + semana B):
+   * '-' descanso, 'O1' jornada de ordeño en el Ordeño 1, 'V2' jornada en la
+   * Vaqueria 2, 'o1' media jornada (ordeño de la manana) en el Ordeño 1.
+   * Si existe, manda sobre lo que calcularia el planificador.
+   */
+  grid?: Record<string, string[]>;
+}
+
+const GRID_CODE = /^(-|[OVo]([1-9]|10))$/;
+
+/** Convierte la casilla guardada ('-', 'O1', 'V2', 'o1') a la celda que usa el resto del codigo. */
+function cellFromCode(worker: MilkingRoutineWorker, code: string): MilkingRosterCell {
+  if (!code || code === '-') return { workerId: worker.userId, kind: 'DESCANSO', isCover: false };
+  const station = Number(code.slice(1)) - 1;
+  if (code[0] === 'o') return { workerId: worker.userId, kind: 'CORTO', post: 'ORDENO', station, isCover: false };
+  const post = code[0] === 'V' ? 'VAQUERIA' : 'ORDENO';
+  const home = worker.homeStation ?? 0;
+  const isCover =
+    worker.role !== 'COMODIN' && (post === 'VAQUERIA' ? !(worker.role === 'VAQUERO' && home === station) : home !== station || worker.role === 'VAQUERO');
+  return { workerId: worker.userId, kind: 'COMPLETO', post, station, isCover };
 }
 
 /** Texto del puesto de un dia de la rutina de ordeño por roles (se guarda en la plantilla y en el turno). */
@@ -348,17 +369,57 @@ export class ShiftPatternsService {
   // Rutinas de ordeño por roles (guardar -> ver -> habilitar)
   // =====================================================================
 
+  /** Las 14 jornadas de una rutina: la planilla editada a mano si existe; si no, la del planificador. */
+  private resolveRoster(stationsCount: number, workers: MilkingRoutineWorker[], grid?: Record<string, string[]>) {
+    if (!grid) {
+      const plan = planMilkingRoster({
+        stationsCount,
+        workers: workers.map((w) => ({ id: w.userId, role: w.role, homeStation: w.homeStation, shortDayOffset: w.shortDayOffset })),
+      });
+      return { ...plan, edited: false };
+    }
+    const days = Array.from({ length: MILKING_CYCLE_LENGTH_DAYS }, (_, dayOffset) => ({
+      dayOffset,
+      cells: workers.map((w) => cellFromCode(w, grid[w.userId]?.[dayOffset] ?? '-')),
+    }));
+    // Cobertura: cada dia, cada ordeño necesita 2 ordeñadores de jornada completa y 1 vaquero.
+    const gaps = days.flatMap((day) =>
+      Array.from({ length: stationsCount }, (_, station) => {
+        const full = day.cells.filter((c) => c.kind === 'COMPLETO' && c.station === station);
+        const ordenadores = full.filter((c) => c.post === 'ORDENO').length;
+        const vaqueros = full.filter((c) => c.post === 'VAQUERIA').length;
+        return [
+          ...(ordenadores < 2 ? [{ dayOffset: day.dayOffset, station, post: 'ORDENO' as const, missing: 2 - ordenadores }] : []),
+          ...(vaqueros < 1 ? [{ dayOffset: day.dayOffset, station, post: 'VAQUERIA' as const, missing: 1 }] : []),
+        ];
+      }).flat(),
+    );
+    return {
+      feasible: gaps.length === 0,
+      cycleLengthDays: MILKING_CYCLE_LENGTH_DAYS,
+      stationsCount,
+      workerOffsets: workers.map((w) => ({
+        workerId: w.userId,
+        offset: Math.max(0, (grid[w.userId] ?? []).findIndex((code) => code.startsWith('o'))),
+        chosenBySystem: false,
+      })),
+      days,
+      gaps,
+      vaqueriaCoversByOrdenadores: 0,
+      warnings: [] as string[],
+      edited: true,
+    };
+  }
+
   /** Planilla de 14 dias de una rutina, a partir de su configuracion. `anchorKey` (YYYY-MM-DD) solo aporta las fechas. */
   private milkingRosterView(
     stationsCount: number,
     workers: MilkingRoutineWorker[],
     nameById: Map<string, string>,
     anchorKey: string | null,
+    grid?: Record<string, string[]>,
   ) {
-    const plan = planMilkingRoster({
-      stationsCount,
-      workers: workers.map((w) => ({ id: w.userId, role: w.role, homeStation: w.homeStation, shortDayOffset: w.shortDayOffset })),
-    });
+    const plan = this.resolveRoster(stationsCount, workers, grid);
     const anchorLocal = anchorKey ? new Date(`${anchorKey}T00:00:00`) : null;
     const dateAt = (dayOffset: number) => (anchorLocal ? toDateKey(addDays(anchorLocal, dayOffset)) : null);
     const offsetByWorker = new Map(plan.workerOffsets.map((w) => [w.workerId, w]));
@@ -367,6 +428,7 @@ export class ShiftPatternsService {
       plan,
       view: {
         feasible: plan.feasible,
+        edited: plan.edited,
         cycleLengthDays: plan.cycleLengthDays,
         stationsCount: plan.stationsCount,
         anchorDate: anchorKey ?? '',
@@ -459,7 +521,7 @@ export class ShiftPatternsService {
       .map((routine) => {
         const config = routine.config as unknown as MilkingRoutineConfig;
         const anchorKey = routine.anchorDate ? routine.anchorDate.toISOString().slice(0, 10) : null;
-        const { view } = this.milkingRosterView(routine.stationsCount, config.workers, nameById, anchorKey);
+        const { view } = this.milkingRosterView(routine.stationsCount, config.workers, nameById, anchorKey, config.grid);
         return {
           id: routine.id,
           name: routine.name,
@@ -512,10 +574,10 @@ export class ShiftPatternsService {
       throw new BadRequestException('Alguna persona de esta rutina ya no está activa en la empresa. Arma una rutina nueva con el equipo actual.');
     }
     const nameById = new Map(users.map((u) => [u.id, u.fullName]));
-    const { plan } = this.milkingRosterView(routine.stationsCount, config.workers, nameById, startKey);
-    if (!plan.feasible) throw new BadRequestException('Esta rutina deja puestos sin cubrir; no se puede habilitar.');
+    const plan = this.resolveRoster(routine.stationsCount, config.workers, config.grid);
+    // Una planilla editada a mano ya se guardo aceptando sus huecos; la calculada no puede tenerlos.
+    if (!plan.feasible && !plan.edited) throw new BadRequestException('Esta rutina deja puestos sin cubrir; no se puede habilitar.');
 
-    const lunchMinutes = Math.max(0, Math.round((hhmmToTime(config.eveningStart).getTime() - hhmmToTime(config.morningEnd).getTime()) / 60_000));
     const dayBefore = addDays(startDate, -1);
     const horizon = addDays(startDate, MILKING_ROUTINE_HORIZON_WEEKS * 7);
     const stillActiveFrom = { OR: [{ validTo: null }, { validTo: { gte: startDate } }] };
@@ -544,72 +606,20 @@ export class ShiftPatternsService {
         replaced.push({ name: other.name, leftWithoutRoutine: leftUsers.map((u) => u.fullName) });
       }
 
-      // 2) Horario compartido de la rutina: resuelve el hueco de medio dia
-      //    entre el ordeño de la manana y el de la tarde.
-      const schedule = await tx.schedule.create({
-        data: {
-          companyId,
-          name: `${routine.name} - Horario`,
-          defaultLunchMinutes: lunchMinutes,
-          lunchWindowStart: hhmmToTime(config.morningEnd),
-          lunchWindowEnd: hhmmToTime(config.eveningStart),
-          lunchToleranceMinutes: 30,
-        },
+      // 2) Horario y plantillas de cada persona.
+      const scheduleId = await this.assignRoutine(tx, {
+        companyId,
+        routine,
+        config,
+        days: plan.days,
+        nameById,
+        anchorDate: startDate,
+        validFrom: startDate,
       });
-
-      // 3) Cada persona: se cierra lo que tuviera y se le asigna esta rutina.
-      for (const worker of config.workers) {
-        const cells = plan.days.map((day) => day.cells.find((cell) => cell.workerId === worker.userId)!);
-        const pattern = await tx.shiftPattern.create({
-          data: {
-            companyId,
-            milkingRoutineId: routine.id,
-            name: `${routine.name} - ${nameById.get(worker.userId) ?? worker.userId}`,
-            cycleLengthDays: MILKING_CYCLE_LENGTH_DAYS,
-            days: {
-              create: cells.map((cell, dayOffset) => {
-                if (cell.kind === 'DESCANSO') {
-                  return { dayOffset, isRestDay: true, rotationType: 'DESCANSO' as const, startTime: null, endTime: null, lunchMinutes: 0, notes: null };
-                }
-                if (cell.kind === 'CORTO') {
-                  return {
-                    dayOffset,
-                    isRestDay: false,
-                    rotationType: 'DIURNO' as const,
-                    startTime: hhmmToTime(config.morningStart),
-                    endTime: hhmmToTime(config.morningEnd),
-                    lunchMinutes: 0,
-                    notes: milkingPostLabel(cell),
-                  };
-                }
-                return {
-                  dayOffset,
-                  isRestDay: false,
-                  rotationType: 'MIXTO' as const,
-                  startTime: hhmmToTime(config.morningStart),
-                  endTime: hhmmToTime(config.eveningEnd),
-                  lunchMinutes,
-                  notes: milkingPostLabel(cell),
-                };
-              }),
-            },
-          },
-        });
-
-        const mine = { userId: worker.userId, ...stillActiveFrom };
-        await tx.userShiftPatternAssignment.updateMany({ where: mine, data: { validTo: dayBefore } });
-        await tx.userSchedule.updateMany({ where: mine, data: { validTo: dayBefore } });
-        await tx.shift.deleteMany({ where: { userId: worker.userId, workDate: { gte: startDate } } });
-
-        await tx.userShiftPatternAssignment.create({
-          data: { userId: worker.userId, patternId: pattern.id, anchorDate: startDate, validFrom: startDate },
-        });
-        await tx.userSchedule.create({ data: { userId: worker.userId, scheduleId: schedule.id, validFrom: startDate } });
-      }
 
       await tx.milkingRoutine.update({
         where: { id: routine.id },
-        data: { status: 'VIGENTE', anchorDate: startDate, validTo: null, scheduleId: schedule.id, activatedAt: new Date() },
+        data: { status: 'VIGENTE', anchorDate: startDate, validTo: null, scheduleId, activatedAt: new Date() },
       });
     }, { timeout: 60_000 });
 
@@ -620,6 +630,220 @@ export class ShiftPatternsService {
     }
 
     return { routineId: routine.id, startDate: startKey, shiftsGenerated, replaced };
+  }
+
+  /**
+   * Pone la planilla de una rutina como horario de sus personas desde
+   * `validFrom`: crea el horario compartido (hueco de medio dia entre el
+   * ordeño de la manana y el de la tarde), una plantilla de 14 dias por
+   * persona y su asignacion; cierra lo que esa persona tuviera y borra sus
+   * turnos futuros (los genera despues quien llama). Los dias anteriores a
+   * `validFrom` no se tocan. `anchorDate` es el lunes de la semana A.
+   */
+  private async assignRoutine(
+    tx: Prisma.TransactionClient,
+    args: {
+      companyId: string;
+      routine: { id: string; name: string };
+      config: MilkingRoutineConfig;
+      days: Array<{ cells: MilkingRosterCell[] }>;
+      nameById: Map<string, string>;
+      anchorDate: Date;
+      validFrom: Date;
+    },
+  ): Promise<string> {
+    const { companyId, routine, config, days, nameById, anchorDate, validFrom } = args;
+    const lunchMinutes = Math.max(0, Math.round((hhmmToTime(config.eveningStart).getTime() - hhmmToTime(config.morningEnd).getTime()) / 60_000));
+    const dayBefore = addDays(validFrom, -1);
+
+    const schedule = await tx.schedule.create({
+      data: {
+        companyId,
+        name: `${routine.name} - Horario`,
+        defaultLunchMinutes: lunchMinutes,
+        lunchWindowStart: hhmmToTime(config.morningEnd),
+        lunchWindowEnd: hhmmToTime(config.eveningStart),
+        lunchToleranceMinutes: 30,
+      },
+    });
+
+    for (const worker of config.workers) {
+      const cells = days.map((day) => day.cells.find((cell) => cell.workerId === worker.userId)!);
+      const pattern = await tx.shiftPattern.create({
+        data: {
+          companyId,
+          milkingRoutineId: routine.id,
+          name: `${routine.name} - ${nameById.get(worker.userId) ?? worker.userId}`,
+          cycleLengthDays: MILKING_CYCLE_LENGTH_DAYS,
+          days: {
+            create: cells.map((cell, dayOffset) => {
+              if (cell.kind === 'DESCANSO') {
+                return { dayOffset, isRestDay: true, rotationType: 'DESCANSO' as const, startTime: null, endTime: null, lunchMinutes: 0, notes: null };
+              }
+              if (cell.kind === 'CORTO') {
+                return {
+                  dayOffset,
+                  isRestDay: false,
+                  rotationType: 'DIURNO' as const,
+                  startTime: hhmmToTime(config.morningStart),
+                  endTime: hhmmToTime(config.morningEnd),
+                  lunchMinutes: 0,
+                  notes: milkingPostLabel(cell),
+                };
+              }
+              return {
+                dayOffset,
+                isRestDay: false,
+                rotationType: 'MIXTO' as const,
+                startTime: hhmmToTime(config.morningStart),
+                endTime: hhmmToTime(config.eveningEnd),
+                lunchMinutes,
+                notes: milkingPostLabel(cell),
+              };
+            }),
+          },
+        },
+      });
+
+      // Lo que empezaba desde esa fecha se borra; lo anterior termina el dia antes.
+      await tx.userShiftPatternAssignment.deleteMany({ where: { userId: worker.userId, validFrom: { gte: validFrom } } });
+      await tx.userSchedule.deleteMany({ where: { userId: worker.userId, validFrom: { gte: validFrom } } });
+      const stillActive = { userId: worker.userId, OR: [{ validTo: null }, { validTo: { gte: validFrom } }] };
+      await tx.userShiftPatternAssignment.updateMany({ where: stillActive, data: { validTo: dayBefore } });
+      await tx.userSchedule.updateMany({ where: stillActive, data: { validTo: dayBefore } });
+      await tx.shift.deleteMany({ where: { userId: worker.userId, workDate: { gte: validFrom } } });
+
+      await tx.userShiftPatternAssignment.create({ data: { userId: worker.userId, patternId: pattern.id, anchorDate, validFrom } });
+      await tx.userSchedule.create({ data: { userId: worker.userId, scheduleId: schedule.id, validFrom } });
+    }
+    return schedule.id;
+  }
+
+  /**
+   * Edita una rutina (personas, ubicacion y la casilla de cada dia). Si es la
+   * VIGENTE, el cambio rige desde `effectiveDate` (hoy o despues): los dias
+   * anteriores quedan como estaban. Las semanas A y B siguen alineadas con
+   * las de siempre. Si deja puestos sin cubrir, no guarda salvo `acceptGaps`.
+   */
+  async updateMilkingRoutine(companyId: string, routineId: string, dto: UpdateMilkingRoutineDto, actingUserId?: string) {
+    const routine = await this.prisma.milkingRoutine.findFirst({ where: { id: routineId, companyId } });
+    if (!routine) throw new NotFoundException('Rutina de ordeño no encontrada.');
+    const previous = routine.config as unknown as MilkingRoutineConfig;
+
+    const userIds = dto.workers.map((w) => w.userId);
+    if (new Set(userIds).size !== userIds.length) throw new BadRequestException('Hay una persona repetida en la rutina.');
+    const users = await this.prisma.user.findMany({ where: { id: { in: userIds }, companyId, isActive: true }, select: { id: true, fullName: true } });
+    if (users.length !== userIds.length) {
+      throw new BadRequestException('Alguna de las personas no está activa en esta empresa. Quítala o cámbiala por otra.');
+    }
+    const nameById = new Map(users.map((u) => [u.id, u.fullName]));
+
+    for (const worker of dto.workers) {
+      const name = nameById.get(worker.userId);
+      if (worker.days.length !== MILKING_CYCLE_LENGTH_DAYS || worker.days.some((code) => !GRID_CODE.test(code))) {
+        throw new BadRequestException(`La planilla de ${name} no es válida.`);
+      }
+      const beyond = worker.days.some((code) => code !== '-' && Number(code.slice(1)) > routine.stationsCount);
+      if (beyond || (worker.role !== 'COMODIN' && (worker.homeStation ?? 0) >= routine.stationsCount)) {
+        throw new BadRequestException(`${name} tiene un ordeño que no existe (solo hay ${routine.stationsCount}).`);
+      }
+    }
+
+    const config: MilkingRoutineConfig = {
+      workers: dto.workers.map((w) => ({
+        userId: w.userId,
+        role: w.role,
+        homeStation: w.role === 'COMODIN' ? undefined : w.homeStation ?? 0,
+        shortDayOffset: Math.max(0, w.days.findIndex((code) => code.startsWith('o'))),
+      })),
+      morningStart: dto.morningStart ?? previous.morningStart,
+      morningEnd: dto.morningEnd ?? previous.morningEnd,
+      eveningStart: dto.eveningStart ?? previous.eveningStart,
+      eveningEnd: dto.eveningEnd ?? previous.eveningEnd,
+      grid: Object.fromEntries(dto.workers.map((w) => [w.userId, w.days])),
+    };
+    const anchorKey = routine.anchorDate ? routine.anchorDate.toISOString().slice(0, 10) : null;
+    const { plan, view } = this.milkingRosterView(routine.stationsCount, config.workers, nameById, anchorKey, config.grid);
+    if (!plan.feasible && !dto.acceptGaps) {
+      return { saved: false, gaps: view.gaps, effectiveDate: null as string | null, shiftsGenerated: 0, leftWithoutRoutine: [] as string[] };
+    }
+    const name = dto.name?.trim() || routine.name;
+
+    const save = (extra: Prisma.MilkingRoutineUpdateInput = {}) => ({
+      where: { id: routine.id },
+      data: { name, config: config as unknown as Prisma.InputJsonValue, ...extra },
+    });
+
+    if (routine.status !== 'VIGENTE' || !routine.anchorDate) {
+      await this.prisma.milkingRoutine.update(save());
+      return { saved: true, gaps: view.gaps, effectiveDate: null, shiftsGenerated: 0, leftWithoutRoutine: [] };
+    }
+
+    // ---- rutina vigente: el cambio rige desde la fecha escogida ----
+    const today = new Date(new Date().setHours(0, 0, 0, 0));
+    if (!dto.effectiveDate) throw new BadRequestException('Indica desde qué día rige el cambio.');
+    const requested = new Date(`${dto.effectiveDate.slice(0, 10)}T00:00:00`);
+    if (Number.isNaN(requested.getTime())) throw new BadRequestException('La fecha no es válida.');
+    if (requested < today) {
+      throw new BadRequestException('El cambio no puede regir hacia atrás: los días ya trabajados se quedan como estaban.');
+    }
+    // `anchorDate` es columna DATE (medianoche UTC): se pasa a medianoche local.
+    const anchorLocal = new Date(`${anchorKey}T00:00:00`);
+    const validFrom = requested < anchorLocal ? anchorLocal : requested;
+
+    const added = userIds.filter((id) => !previous.workers.some((w) => w.userId === id));
+    if (added.length) {
+      const others = await this.prisma.milkingRoutine.findMany({ where: { companyId, status: 'VIGENTE', id: { not: routine.id } } });
+      for (const other of others) {
+        const clash = (other.config as unknown as MilkingRoutineConfig).workers.find((w) => added.includes(w.userId));
+        if (clash) throw new BadRequestException(`${nameById.get(clash.userId)} ya está en la rutina vigente "${other.name}".`);
+      }
+    }
+    const removed = previous.workers.map((w) => w.userId).filter((id) => !userIds.includes(id));
+    const removedUsers = removed.length ? await this.prisma.user.findMany({ where: { id: { in: removed } }, select: { fullName: true } }) : [];
+
+    await this.prisma.$transaction(
+      async (tx) => {
+        for (const userId of removed) {
+          const mine = { userId, pattern: { milkingRoutineId: routine.id } };
+          await tx.userShiftPatternAssignment.deleteMany({ where: { ...mine, validFrom: { gte: validFrom } } });
+          await tx.userShiftPatternAssignment.updateMany({ where: { ...mine, OR: [{ validTo: null }, { validTo: { gte: validFrom } }] }, data: { validTo: addDays(validFrom, -1) } });
+          if (routine.scheduleId) {
+            const mySchedule = { userId, scheduleId: routine.scheduleId };
+            await tx.userSchedule.deleteMany({ where: { ...mySchedule, validFrom: { gte: validFrom } } });
+            await tx.userSchedule.updateMany({ where: { ...mySchedule, OR: [{ validTo: null }, { validTo: { gte: validFrom } }] }, data: { validTo: addDays(validFrom, -1) } });
+          }
+          await tx.shift.deleteMany({ where: { userId, workDate: { gte: validFrom } } });
+        }
+        const scheduleId = await this.assignRoutine(tx, {
+          companyId,
+          routine: { id: routine.id, name },
+          config,
+          days: plan.days,
+          nameById,
+          anchorDate: anchorLocal,
+          validFrom,
+        });
+        await tx.milkingRoutine.update(save({ scheduleId }));
+        await tx.auditLog.create({
+          data: {
+            companyId,
+            userId: actingUserId ?? null,
+            entity: 'MilkingRoutine',
+            entityId: routine.id,
+            action: 'EDIT_ACTIVE_ROUTINE',
+            diff: { effectiveDate: toDateKey(validFrom), previousGrid: previous.grid ?? null, grid: config.grid } as Prisma.InputJsonValue,
+          },
+        });
+      },
+      { timeout: 60_000 },
+    );
+
+    let shiftsGenerated = 0;
+    const horizon = addDays(validFrom, MILKING_ROUTINE_HORIZON_WEEKS * 7);
+    for (const userId of userIds) shiftsGenerated += await this.generateShiftsForUser(userId, validFrom, horizon);
+
+    return { saved: true, gaps: view.gaps, effectiveDate: toDateKey(validFrom), shiftsGenerated, leftWithoutRoutine: removedUsers.map((u) => u.fullName) };
   }
 
   /** Borra una rutina que solo esta guardada (nunca ha regido). */
