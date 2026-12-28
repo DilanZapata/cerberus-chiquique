@@ -29,6 +29,9 @@ function localDate(offsetDays = 0): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+/** Solicitudes que se aprueban por peticion al aprobar todas (el servidor acepta hasta 300). */
+const BULK_CHUNK = 50;
+
 function hoursLabel(hours: number): string {
   return `${hours} ${hours === 1 ? 'hora' : 'horas'}`;
 }
@@ -54,6 +57,8 @@ export default function OvertimeApprovalPage() {
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkNotes, setBulkNotes] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
+  /** Avance de la aprobacion en tandas: cuantas solicitudes ya se procesaron. */
+  const [bulkProgress, setBulkProgress] = useState(0);
   const [bulkMessage, setBulkMessage] = useState<{ ok: boolean; text: string; skipped: string[] } | null>(null);
 
   const [formUserId, setFormUserId] = useState('');
@@ -122,29 +127,48 @@ export default function OvertimeApprovalPage() {
   async function approveAll() {
     setBulkBusy(true);
     setBulkMessage(null);
+    setBulkProgress(0);
     setError(null);
+
+    // Se aprueba en tandas de BULK_CHUNK: una sola peticion con cientos de solicitudes
+    // tardaria mucho (cada una recalcula su dia), y asi se ve el avance. Si una tanda falla,
+    // lo ya aprobado queda aprobado y se informa hasta donde llego.
+    const rows = bulkPlan.map(({ item, pending, hours }) => ({ id: item.id, approvedHours: hours < pending ? hours : undefined, hours }));
+    let approvedCount = 0;
+    let approvedHours = 0;
+    const skipped: string[] = [];
+    let failure: string | null = null;
     try {
-      const result = await reviewManyOvertime(
-        bulkPlan.map(({ item, pending, hours }) => ({ id: item.id, approvedHours: hours < pending ? hours : undefined })),
-        bulkNotes.trim() || undefined,
-      );
-      setBulkOpen(false);
+      for (let start = 0; start < rows.length; start += BULK_CHUNK) {
+        const chunk = rows.slice(start, start + BULK_CHUNK);
+        const result = await reviewManyOvertime(
+          chunk.map(({ id, approvedHours: hours }) => ({ id, approvedHours: hours })),
+          bulkNotes.trim() || undefined,
+        );
+        approvedCount += result.approvedCount;
+        approvedHours += result.approvedHours;
+        skipped.push(...result.skipped.map((row) => `${row.fullName ?? 'Una solicitud'}${row.workDate ? ` (${row.workDate})` : ''}: ${row.reason}`));
+        setBulkProgress(Math.min(start + BULK_CHUNK, rows.length));
+      }
+    } catch (err) {
+      failure = (err as Error).message;
+    }
+
+    setBulkOpen(false);
+    if (failure === null) {
       setBulkNotes('');
       setPartial({});
-      setBulkMessage({
-        ok: result.skipped.length === 0,
-        text:
-          result.approvedCount > 0
-            ? `Listo: se aprobaron ${result.approvedCount} solicitud(es), ${hoursLabel(result.approvedHours)} extra en total.`
-            : 'No se aprobó ninguna solicitud.',
-        skipped: result.skipped.map((row) => `${row.fullName ?? 'Una solicitud'}${row.workDate ? ` (${row.workDate})` : ''}: ${row.reason}`),
-      });
-      await load();
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setBulkBusy(false);
     }
+    setBulkMessage({
+      ok: failure === null && skipped.length === 0,
+      text:
+        (approvedCount > 0
+          ? `${failure ? 'Se alcanzaron a aprobar' : 'Listo: se aprobaron'} ${approvedCount} solicitud(es), ${hoursLabel(Math.round(approvedHours * 1000) / 1000)} extra en total.`
+          : 'No se aprobó ninguna solicitud.') + (failure ? ` Se detuvo por un error: ${failure} Vuelve a tocar "Aprobar todas" para continuar con las que faltan.` : ''),
+      skipped,
+    });
+    await load();
+    setBulkBusy(false);
   }
 
   async function submitAuthorization(event: FormEvent) {
@@ -304,7 +328,7 @@ export default function OvertimeApprovalPage() {
             </div>
             <div className="flex flex-wrap gap-2">
               <Button variant="success" disabled={bulkBusy} onClick={approveAll}>
-                {bulkBusy ? 'Aprobando...' : `Sí, aprobar las ${items.length}`}
+                {bulkBusy ? `Aprobando... ${bulkProgress} de ${items.length}` : `Sí, aprobar las ${items.length}`}
               </Button>
               <Button variant="secondary" disabled={bulkBusy} onClick={() => setBulkOpen(false)}>
                 Cancelar
