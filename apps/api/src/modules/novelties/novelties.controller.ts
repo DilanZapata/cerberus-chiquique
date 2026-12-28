@@ -5,6 +5,7 @@ import { CalculateDailyNoveltiesDto } from './dto/calculate-daily-novelties.dto'
 import { OvertimeApprovalService } from './services/overtime-approval.service';
 import { ReviewNoveltyDto } from './dto/review-novelty.dto';
 import { AuthorizeOvertimeDto } from './dto/authorize-overtime.dto';
+import { ReviewManyOvertimeDto } from './dto/review-many-overtime.dto';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser, AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 
@@ -53,6 +54,13 @@ export class NoveltiesController {
     @CurrentUser() currentUser: AuthenticatedUser,
   ) {
     return this.overtimeApprovalService.review(overtimeApprovalId, dto, currentUser);
+  }
+
+  /** Aprueba varias solicitudes pendientes de una vez (la lista que se tiene en pantalla). */
+  @Roles(UserRole.ADMIN, UserRole.HR, UserRole.SUPERVISOR)
+  @Post('overtime/review-many')
+  reviewManyOvertime(@Body() dto: ReviewManyOvertimeDto, @CurrentUser() currentUser: AuthenticatedUser) {
+    return this.overtimeApprovalService.reviewMany(currentUser, dto);
   }
 
   /** Autoriza N horas extra a una persona para un dia (antes o despues de trabajarlas). */

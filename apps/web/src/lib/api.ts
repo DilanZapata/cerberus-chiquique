@@ -115,6 +115,19 @@ export function reviewOvertime(
   return apiJson(`/novelties/overtime/${id}/review`, { method: 'POST', body: JSON.stringify(body) });
 }
 
+/** Aprueba de una vez las solicitudes de la lista (las que se tienen en pantalla). */
+export function reviewManyOvertime(
+  items: Array<{ id: string; approvedHours?: number }>,
+  notes?: string,
+): Promise<{
+  approvedCount: number;
+  approvedHours: number;
+  approved: Array<{ fullName: string; workDate: string; hours: number }>;
+  skipped: Array<{ fullName: string | null; workDate: string | null; reason: string }>;
+}> {
+  return apiJson('/novelties/overtime/review-many', { method: 'POST', body: JSON.stringify({ items, notes }) });
+}
+
 /** Autorizacion de horas extra de una persona en un dia, con lo que realmente trabajo. */
 export interface OvertimeAuthorizationRow {
   userId: string;

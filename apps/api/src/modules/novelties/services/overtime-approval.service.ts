@@ -6,6 +6,7 @@ import { AuthenticatedUser } from '../../../common/decorators/current-user.decor
 import { NoveltiesService } from '../novelties.service';
 import { ReviewNoveltyDto } from '../dto/review-novelty.dto';
 import { AuthorizeOvertimeDto } from '../dto/authorize-overtime.dto';
+import { ReviewManyOvertimeDto } from '../dto/review-many-overtime.dto';
 
 const OVERTIME_DETAIL_CODES: PrismaNoveltyCode[] = ['HEOD', 'HEON', 'HEFD', 'HEFN'] as PrismaNoveltyCode[];
 const MAX_RANGE_DAYS = 62;
@@ -258,6 +259,59 @@ export class OvertimeApprovalService {
 
     await this.noveltiesService.calculateAndPersistForDay(userId, dateKey(workDate));
     return this.describe(userId, workDate);
+  }
+
+  /**
+   * Aprueba de una vez las solicitudes de la lista (las que la persona tiene
+   * en pantalla), una por una y por el mismo camino de `review`: cada una
+   * suma sus horas a la autorizacion de ese dia, se recalcula y queda en
+   * auditoria. Solo toca las que se le mandan: una solicitud nueva que
+   * aparecio despues de abrir la lista no se aprueba por accidente. Si alguna
+   * ya no esta pendiente (otra persona la decidio, o el dia se recalculo),
+   * se salta y se informa; el resto sigue.
+   */
+  async reviewMany(actor: AuthenticatedUser, dto: ReviewManyOvertimeDto) {
+    await this.assertCanApprove(actor);
+    const ids = dto.items.map((item) => item.id);
+    if (new Set(ids).size !== ids.length) throw new BadRequestException('Hay solicitudes repetidas en la lista.');
+
+    const approved: Array<{ fullName: string; workDate: string; hours: number }> = [];
+    const skipped: Array<{ fullName: string | null; workDate: string | null; reason: string }> = [];
+
+    for (const item of dto.items) {
+      const approval = await this.prisma.overtimeApproval.findFirst({
+        where: { id: item.id, novelty: { user: { companyId: actor.companyId } } },
+        include: { novelty: { include: { user: { select: { fullName: true } } } } },
+      });
+      if (!approval) {
+        skipped.push({ fullName: null, workDate: null, reason: 'Ya no existe: el día se recalculó. Vuelve a abrir la lista.' });
+        continue;
+      }
+      const who = { fullName: approval.novelty.user.fullName, workDate: dateKey(approval.novelty.workDate) };
+      if (approval.status !== PrismaNoveltyStatus.PENDIENTE) {
+        skipped.push({ ...who, reason: 'Ya estaba decidida.' });
+        continue;
+      }
+      const pending = approval.requestedHours.toNumber();
+      const hours = Math.min(item.approvedHours ?? pending, pending);
+      try {
+        await this.review(
+          item.id,
+          { status: NoveltyStatus.APROBADA, approvedHours: hours < pending ? hours : undefined, notes: dto.notes?.trim() || undefined },
+          actor,
+        );
+        approved.push({ ...who, hours });
+      } catch (error) {
+        skipped.push({ ...who, reason: error instanceof Error ? error.message : 'No se pudo aprobar.' });
+      }
+    }
+
+    return {
+      approvedCount: approved.length,
+      approvedHours: Math.round(approved.reduce((sum, row) => sum + row.hours, 0) * 1000) / 1000,
+      approved,
+      skipped,
+    };
   }
 
   private async describe(userId: string, workDate: Date) {

@@ -2,7 +2,7 @@
 
 import { FormEvent, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Clock3, PartyPopper } from 'lucide-react';
+import { CheckCheck, Clock3, PartyPopper } from 'lucide-react';
 import {
   Employee,
   OvertimeAuthorizationRow,
@@ -11,6 +11,7 @@ import {
   getEmployees,
   getOvertimeAuthorizations,
   getPendingOvertime,
+  reviewManyOvertime,
   reviewOvertime,
 } from '@/lib/api';
 import { PageHeader } from '@/components/ui/PageHeader';
@@ -48,6 +49,12 @@ export default function OvertimeApprovalPage() {
   const [busyId, setBusyId] = useState<string | null>(null);
   /** Horas a aprobar elegidas por solicitud (por defecto, todo lo pendiente). */
   const [partial, setPartial] = useState<Record<string, number>>({});
+
+  // Aprobar todas las pendientes de una vez.
+  const [bulkOpen, setBulkOpen] = useState(false);
+  const [bulkNotes, setBulkNotes] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkMessage, setBulkMessage] = useState<{ ok: boolean; text: string; skipped: string[] } | null>(null);
 
   const [formUserId, setFormUserId] = useState('');
   const [formDate, setFormDate] = useState(localDate());
@@ -100,6 +107,43 @@ export default function OvertimeApprovalPage() {
       setError((err as Error).message);
     } finally {
       setBusyId(null);
+    }
+  }
+
+  // Lo que se aprobaria: cada solicitud con las horas elegidas en su lista (por defecto, todo lo pendiente).
+  const bulkPlan = items.map((item) => {
+    const pending = Number(item.requestedHours);
+    const hours = Math.min(partial[item.id] ?? pending, pending);
+    return { item, pending, hours };
+  });
+  const bulkHours = bulkPlan.reduce((sum, row) => sum + row.hours, 0);
+  const bulkPeople = new Set(items.map((item) => item.novelty.userId)).size;
+
+  async function approveAll() {
+    setBulkBusy(true);
+    setBulkMessage(null);
+    setError(null);
+    try {
+      const result = await reviewManyOvertime(
+        bulkPlan.map(({ item, pending, hours }) => ({ id: item.id, approvedHours: hours < pending ? hours : undefined })),
+        bulkNotes.trim() || undefined,
+      );
+      setBulkOpen(false);
+      setBulkNotes('');
+      setPartial({});
+      setBulkMessage({
+        ok: result.skipped.length === 0,
+        text:
+          result.approvedCount > 0
+            ? `Listo: se aprobaron ${result.approvedCount} solicitud(es), ${hoursLabel(result.approvedHours)} extra en total.`
+            : 'No se aprobó ninguna solicitud.',
+        skipped: result.skipped.map((row) => `${row.fullName ?? 'Una solicitud'}${row.workDate ? ` (${row.workDate})` : ''}: ${row.reason}`),
+      });
+      await load();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBulkBusy(false);
     }
   }
 
@@ -197,8 +241,77 @@ export default function OvertimeApprovalPage() {
       </Card>
 
       <section className="space-y-3">
-        <h2 className="text-sm font-semibold text-ink">Pendientes por decidir</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-ink">Pendientes por decidir</h2>
+          {items.length > 0 && (
+            <Button variant="success" disabled={bulkBusy || bulkOpen} onClick={() => setBulkOpen(true)}>
+              <CheckCheck size={16} />
+              Aprobar todas ({items.length})
+            </Button>
+          )}
+        </div>
         {loading && <p className="text-sm text-ink-muted">Cargando...</p>}
+
+        {bulkMessage && (
+          <div className={`rounded-lg p-3 text-sm ${bulkMessage.ok ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-900'}`}>
+            <p>{bulkMessage.text}</p>
+            {bulkMessage.skipped.length > 0 && (
+              <>
+                <p className="mt-1 font-medium">No se aprobaron estas, revísalas:</p>
+                <ul className="mt-1 list-disc pl-5">
+                  {bulkMessage.skipped.map((line) => (
+                    <li key={line}>{line}</li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </div>
+        )}
+
+        {bulkOpen && items.length > 0 && (
+          <Card className="space-y-3 border-emerald-300 bg-emerald-50/40 p-4">
+            <p className="text-sm text-ink">
+              Vas a aprobar <span className="font-semibold">{hoursLabel(bulkHours)}</span> extra en{' '}
+              <span className="font-semibold">{items.length} solicitud(es)</span> de <span className="font-semibold">{bulkPeople} persona(s)</span>. Se pagan
+              como horas extra aprobadas.
+              {Object.keys(partial).length > 0 && ' Se respetan las horas que escogiste en cada una.'}
+            </p>
+            <ul className="max-h-44 divide-y divide-line-hair overflow-y-auto rounded-lg border border-line-hair bg-surface-card text-sm">
+              {bulkPlan.map(({ item, pending, hours }) => (
+                <li key={item.id} className="flex items-center justify-between gap-3 px-3 py-1.5">
+                  <span className="text-ink">
+                    {item.novelty.user.fullName} <span className="text-xs text-ink-muted">· {item.novelty.workDate.slice(0, 10)}</span>
+                  </span>
+                  <span className="tabular-nums text-ink-secondary">
+                    {hours} h{hours < pending ? ` de ${pending}` : ''}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <div>
+              <label className={labelClass} htmlFor="bulk-notes">
+                Motivo (opcional, queda en todas)
+              </label>
+              <input
+                id="bulk-notes"
+                type="text"
+                maxLength={500}
+                value={bulkNotes}
+                onChange={(e) => setBulkNotes(e.target.value)}
+                placeholder="Ej. cierre de mes"
+                className={inputClass}
+              />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="success" disabled={bulkBusy} onClick={approveAll}>
+                {bulkBusy ? 'Aprobando...' : `Sí, aprobar las ${items.length}`}
+              </Button>
+              <Button variant="secondary" disabled={bulkBusy} onClick={() => setBulkOpen(false)}>
+                Cancelar
+              </Button>
+            </div>
+          </Card>
+        )}
 
         {!loading && !error && items.length === 0 && (
           <Card className="flex flex-col items-center gap-2 p-8 text-center">
