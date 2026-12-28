@@ -1070,6 +1070,8 @@ export interface KioskFaceClockResult {
   employeeCode: string;
   logType: 'CHECK_IN' | 'LUNCH_OUT' | 'LUNCH_IN' | 'CHECK_OUT';
   loggedAt: string;
+  /** Turno de noche por dia: la pausa entre los dos bloques es un descanso, no un almuerzo. */
+  breakIsRest?: boolean;
 }
 
 /**

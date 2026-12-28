@@ -1,8 +1,8 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { KioskApiError, kioskClock, kioskFaceClock, kioskFaceProbe } from '@/lib/api';
+import { useEffect, useRef, useState } from 'react';
+import { kioskClock } from '@/lib/api';
 import { useCameraStream } from '@/hooks/useCameraStream';
 
 const LOG_TYPE_LABELS: Record<string, string> = {
@@ -12,392 +12,363 @@ const LOG_TYPE_LABELS: Record<string, string> = {
   CHECK_OUT: 'Salida registrada',
 };
 
+// Turno de noche manejado por dia: la pausa entre los dos bloques es un descanso, no un almuerzo.
+const REST_BREAK_LABELS: Record<string, string> = {
+  LUNCH_OUT: 'Salida a descanso registrada',
+  LUNCH_IN: 'Entrada de descanso registrada',
+};
+
+function markLabel(result: { logType: string; breakIsRest?: boolean }): string {
+  return (result.breakIsRest ? REST_BREAK_LABELS[result.logType] : undefined) ?? LOG_TYPE_LABELS[result.logType];
+}
+
+function formatTime(iso: string): string {
+  return new Date(iso).toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' });
+}
+
 // Todo configurable en un solo lugar, igual que en el kiosco movil.
-const PROBE_INTERVAL_MS = 1200; // cada cuanto se toma una foto liviana para sondear si hay alguien
-const STABILITY_THRESHOLD = 2; // sondeos consecutivos de la MISMA persona antes de capturar de verdad
-const RESULT_DISPLAY_MS = 3500; // cuanto se muestra el resultado (exito/rechazo/error) en pantalla
-const COOLDOWN_MS = 2500; // pausa corta tras mostrar el resultado antes de reanudar la deteccion
+const MAX_IDENTIFIER_LENGTH = 20;
+const PIN_RESULT_VISIBLE_MS = 7000; // cuanto queda en pantalla el resultado del registro por cedula/codigo/PIN
+const LOCATION_TIMEOUT_MS = 12000; // tope de espera por una posicion nueva
+const LOCATION_CACHE_MS = 2 * 60_000; // el kiosco es una terminal fija: la ultima posicion sirve un rato
+const LOCATION_REFRESH_MS = 90_000; // cada cuanto se refresca la posicion en segundo plano
 
-type KioskState = 'INITIALIZING' | 'READY' | 'DETECTING' | 'CAPTURING' | 'PROCESSING' | 'SUCCESS' | 'REJECTED' | 'ERROR' | 'COOLDOWN';
-type ResultTone = 'success' | 'warning' | 'error';
+// Teclado en pantalla del kiosco: botones grandes y siempre visibles.
+const KEYPAD_ROWS = [
+  ['1', '2', '3'],
+  ['4', '5', '6'],
+  ['7', '8', '9'],
+  ['ABC', '0', 'DEL'],
+];
 
-const FRAME_COLOR: Record<KioskState, string> = {
-  INITIALIZING: '#cbd5e1',
-  READY: '#cbd5e1',
-  DETECTING: '#3b82f6',
-  CAPTURING: '#3b82f6',
-  PROCESSING: '#f59e0b',
-  SUCCESS: '#059669',
-  REJECTED: '#d97706',
-  ERROR: '#dc2626',
-  COOLDOWN: '#cbd5e1',
-};
+type Coords = { latitude: number; longitude: number };
 
-const STATUS_LABEL: Record<KioskState, string> = {
-  INITIALIZING: 'Preparando camara...',
-  READY: 'Buscando rostro...',
-  DETECTING: 'Buscando rostro...',
-  CAPTURING: 'Rostro detectado, capturando...',
-  PROCESSING: 'Validando informacion...',
-  SUCCESS: 'Registro exitoso',
-  REJECTED: 'No fue posible validar el registro',
-  ERROR: 'Ocurrio un problema',
-  COOLDOWN: 'Preparando el siguiente registro...',
-};
+let cachedCoords: { coords: Coords; at: number } | null = null;
 
-function getCurrentCoords(): Promise<{ latitude: number; longitude: number }> {
+/**
+ * Ubicacion del kiosco. Pedir una posicion nueva puede tardar varios
+ * segundos (o no llegar nunca bajo techo), y eso dejaba el boton "Registrar"
+ * cargando sin responder. Por eso: se reutiliza la ultima posicion un par de
+ * minutos, la espera tiene tope, y si no llega una nueva el navegador puede
+ * entregar la ultima conocida (maximumAge). Igual que el kiosco movil.
+ */
+function getCurrentCoords(): Promise<Coords> {
+  if (cachedCoords && Date.now() - cachedCoords.at < LOCATION_CACHE_MS) return Promise.resolve(cachedCoords.coords);
   return new Promise((resolve, reject) => {
     if (!navigator.geolocation) {
       reject(new Error('Este navegador no soporta geolocalizacion.'));
       return;
     }
     navigator.geolocation.getCurrentPosition(
-      (position) => resolve({ latitude: position.coords.latitude, longitude: position.coords.longitude }),
-      () => reject(new Error('Se necesita permiso de ubicacion para identificar la sede de este kiosco.')),
-      { enableHighAccuracy: true },
+      (position) => {
+        const coords = { latitude: position.coords.latitude, longitude: position.coords.longitude };
+        cachedCoords = { coords, at: Date.now() };
+        resolve(coords);
+      },
+      (error) =>
+        reject(
+          new Error(
+            error.code === error.PERMISSION_DENIED
+              ? 'Se necesita permiso de ubicacion para identificar la sede de este kiosco.'
+              : 'No se pudo obtener la ubicacion. Verifica que el GPS este encendido e intenta de nuevo.',
+          ),
+        ),
+      { enableHighAccuracy: true, timeout: LOCATION_TIMEOUT_MS, maximumAge: 10 * 60_000 },
     );
   });
 }
 
 /**
- * Modo Kiosco web: la camara analiza continuamente buscando un rostro
- * (sondeo periodico contra `/kiosk/face-probe`, que solo identifica sin
- * registrar nada) y, cuando detecta la MISMA persona de forma estable
- * durante `STABILITY_THRESHOLD` sondeos seguidos, captura automaticamente y
- * registra la marca real via `/kiosk/face-clock` (sujeto al guard de
- * duplicados de 5 minutos del backend). El PIN queda como respaldo
- * secundario. Puerto directo de la misma maquina de estados del kiosco
- * movil (apps/mobile/src/screens/KioskScreen.tsx), sin login previo.
+ * Kiosco web, igual que el kiosco movil (apps/mobile/src/screens/KioskScreen.tsx):
+ * la persona ve su propia camara en un recuadro cuadrado (para confirmar que
+ * la foto de evidencia va a salir bien), digita UN SOLO VALOR (cedula, codigo
+ * de empleado o PIN) en el teclado de la pantalla y registra; la foto se toma
+ * en ese momento y el servidor la compara con el rostro enrolado de esa
+ * persona. Sin login previo.
  */
 export default function KioskFacialPage() {
   const { videoRef, ready: cameraReady, error: cameraError, capturePhoto } = useCameraStream();
 
-  const [kioskState, setKioskState] = useState<KioskState>('INITIALIZING');
-  const [statusDetail, setStatusDetail] = useState<string | null>(null);
-  const [resultMessage, setResultMessage] = useState<string | null>(null);
-  const [resultTone, setResultTone] = useState<ResultTone | null>(null);
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [locationError, setLocationError] = useState<string | null>(null);
-  const [showPinMode, setShowPinMode] = useState(false);
+  // Todo debe caber en una sola pantalla, sin scroll, en cualquier
+  // dispositivo: el tamano de la camara y de las teclas se calcula en
+  // proporcion a la pantalla real.
+  const [screen, setScreen] = useState({ width: 1024, height: 768 });
+  useEffect(() => {
+    const update = () => setScreen({ width: window.innerWidth, height: window.innerHeight });
+    update();
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, []);
+  const isCompact = screen.height < 700;
+  const pinCameraSize = Math.round(Math.min(screen.height * (isCompact ? 0.14 : 0.18), screen.width * 0.36, 140));
+  const keypadKeyHeight = Math.max(40, Math.min(64, Math.floor((screen.height - 350 - pinCameraSize) / 4) - 8));
+
   const [pageVisible, setPageVisible] = useState(true);
 
-  // Todo lo que decide el flujo (no solo lo visual) vive en refs: un
-  // candado de proceso real que se revisa ANTES de disparar cualquier
-  // captura, no solo un boton deshabilitado.
-  const isProcessingRef = useRef(false);
-  const pageVisibleRef = useRef(true);
-  const stableMatchRef = useRef<{ fullName: string; count: number } | null>(null);
-  const coordsRef = useRef<{ latitude: number; longitude: number } | null>(null);
-  const pollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const resultTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const cooldownTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  // Equivalente web de useIsFocused: pausa el sondeo si la pestana no esta visible.
+  // Equivalente web de useIsFocused: si la pestana no esta visible no se refresca la ubicacion.
   useEffect(() => {
     function handleVisibility() {
-      pageVisibleRef.current = !document.hidden;
       setPageVisible(!document.hidden);
     }
     document.addEventListener('visibilitychange', handleVisibility);
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, []);
 
-  function clearAllTimers() {
-    if (pollTimeoutRef.current) clearTimeout(pollTimeoutRef.current);
-    if (resultTimeoutRef.current) clearTimeout(resultTimeoutRef.current);
-    if (cooldownTimeoutRef.current) clearTimeout(cooldownTimeoutRef.current);
-    pollTimeoutRef.current = null;
-    resultTimeoutRef.current = null;
-    cooldownTimeoutRef.current = null;
-  }
-
-  function scheduleNextProbe(delayMs: number) {
-    if (pollTimeoutRef.current) clearTimeout(pollTimeoutRef.current);
-    pollTimeoutRef.current = setTimeout(runProbeTick, delayMs);
-  }
-
-  /** Un solo sondeo: toma una foto liviana, pregunta quien es (sin registrar nada), y decide si ya hay estabilidad suficiente para capturar de verdad. */
-  async function runProbeTick() {
-    if (!pageVisibleRef.current || isProcessingRef.current || showPinMode || !coordsRef.current) return;
-
-    try {
-      const photo = capturePhoto(0.4);
-      if (isProcessingRef.current || !pageVisibleRef.current) return; // pudo cambiar mientras se tomaba la foto
-      if (!photo) {
-        stableMatchRef.current = null;
-        setKioskState('DETECTING');
-        setStatusDetail(null);
-        scheduleNextProbe(PROBE_INTERVAL_MS);
-        return;
-      }
-
-      const result = await kioskFaceProbe(coordsRef.current.latitude, coordsRef.current.longitude, photo);
-      if (isProcessingRef.current || !pageVisibleRef.current) return;
-
-      if (result.recognized && result.fullName) {
-        if (stableMatchRef.current?.fullName === result.fullName) {
-          stableMatchRef.current.count += 1;
-        } else {
-          stableMatchRef.current = { fullName: result.fullName, count: 1 };
-        }
-        setKioskState('DETECTING');
-        setStatusDetail(`Rostro detectado: ${result.fullName}. Mantente frente a la camara...`);
-
-        if (stableMatchRef.current.count >= STABILITY_THRESHOLD) {
-          stableMatchRef.current = null;
-          await captureAndCommit();
-          return; // captureAndCommit ya se encarga de reanudar el sondeo cuando corresponda
-        }
-      } else {
-        stableMatchRef.current = null;
-        setKioskState('DETECTING');
-        setStatusDetail(null);
-      }
-    } catch {
-      // Fallo de red/temporal en el sondeo: no es una condicion de error
-      // para el usuario, simplemente se sigue buscando en el proximo ciclo.
-      stableMatchRef.current = null;
-    }
-
-    scheduleNextProbe(PROBE_INTERVAL_MS);
-  }
-
-  /**
-   * Funcion UNICA de captura+registro, usada tanto por la deteccion
-   * automatica (al llegar a la estabilidad requerida) como por el boton
-   * manual -- exactamente las mismas reglas de seguridad para ambas. El
-   * candado `isProcessingRef` se activa aqui y solo se libera cuando el
-   * flujo vuelve a READY (incluye el tiempo de mostrar el resultado y el
-   * cooldown), nunca antes.
-   */
-  const captureAndCommit = useCallback(async () => {
-    if (isProcessingRef.current || !coordsRef.current) return;
-
-    isProcessingRef.current = true;
-    setIsProcessing(true);
-    if (pollTimeoutRef.current) {
-      clearTimeout(pollTimeoutRef.current);
-      pollTimeoutRef.current = null;
-    }
-    setKioskState('CAPTURING');
-    setResultMessage(null);
-    setResultTone(null);
-
-    try {
-      const photo = capturePhoto(0.7);
-      if (!photo) throw new Error('No se pudo tomar la foto.');
-
-      setKioskState('PROCESSING');
-      const result = await kioskFaceClock(coordsRef.current.latitude, coordsRef.current.longitude, photo);
-      setResultTone('success');
-      setResultMessage(`${result.fullName}: ${LOG_TYPE_LABELS[result.logType]} a las ${new Date(result.loggedAt).toLocaleTimeString()}`);
-      setKioskState('SUCCESS');
-    } catch (err) {
-      if (err instanceof KioskApiError) {
-        setResultTone('warning');
-        setResultMessage(err.message);
-        setKioskState('REJECTED');
-      } else {
-        setResultTone('error');
-        setResultMessage((err as Error).message || 'No se pudo conectar con el servidor. Intenta de nuevo.');
-        setKioskState('ERROR');
-      }
-    }
-
-    scheduleReturnToReady();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [capturePhoto]);
-
-  /** Muestra el resultado un tiempo breve, pasa por un cooldown corto, y solo ENTONCES libera el candado real y reanuda la deteccion. */
-  function scheduleReturnToReady() {
-    resultTimeoutRef.current = setTimeout(() => {
-      setKioskState('COOLDOWN');
-      cooldownTimeoutRef.current = setTimeout(() => {
-        isProcessingRef.current = false;
-        setIsProcessing(false);
-        stableMatchRef.current = null;
-        setResultMessage(null);
-        setResultTone(null);
-        setStatusDetail(null);
-        if (pageVisibleRef.current && !showPinMode) {
-          setKioskState('READY');
-          scheduleNextProbe(0);
-        }
-      }, COOLDOWN_MS);
-    }, RESULT_DISPLAY_MS);
-  }
-
-  /** Respaldo manual: misma funcion de captura+registro, mismo candado -- solo se dispara si nada esta en proceso. */
-  function handleManualCapture() {
-    if (isProcessingRef.current) return;
-    captureAndCommit();
-  }
-
-  const initialize = useCallback(async () => {
-    setKioskState('INITIALIZING');
-    setLocationError(null);
-    try {
-      const coords = await getCurrentCoords();
-      coordsRef.current = coords;
-      setKioskState('READY');
-      scheduleNextProbe(0);
-    } catch (err) {
-      coordsRef.current = null;
-      setLocationError((err as Error).message);
-      setKioskState('ERROR');
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Ciclo de vida: solo se inicializa/sondea mientras la camara esta lista,
-  // la pestana esta visible y no estamos en modo PIN. Al perder cualquiera
-  // de estas condiciones se limpian los timers y se libera el candado -- al
-  // volver, se reinicializa desde cero (nueva ubicacion, nuevo ciclo).
-  useEffect(() => {
-    if (!pageVisible || !cameraReady || showPinMode) {
-      clearAllTimers();
-      isProcessingRef.current = false;
-      setIsProcessing(false);
-      stableMatchRef.current = null;
-      return;
-    }
-    initialize();
-    return () => {
-      clearAllTimers();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pageVisible, cameraReady, showPinMode]);
-
-  // ---- Modo codigo/PIN (respaldo): UN solo campo -- cedula, codigo de
-  // empleado, O PIN, cualquiera de los tres identifica. ----
+  // ---- Un solo campo: cedula, codigo de empleado, O PIN, cualquiera de los
+  // tres identifica. ----
   const [identifier, setIdentifier] = useState('');
   const [pinMessage, setPinMessage] = useState<string | null>(null);
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinLoading, setPinLoading] = useState(false);
+  // Por defecto se digita con los numeros de la propia pantalla (cedula y
+  // PIN). "ABC" abre el teclado del equipo, solo para codigos con letras.
+  const [lettersKeyboard, setLettersKeyboard] = useState(false);
+  const pinSubmittingRef = useRef(false);
+  const pinResultTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const alertButtonRef = useRef<HTMLButtonElement>(null);
+
+  // Mientras el kiosco esta en esta pantalla, la ubicacion se va refrescando
+  // sola: asi al tocar "Registrar" ya esta lista y la marca sale al instante.
+  useEffect(() => {
+    if (!pageVisible) return;
+    const refresh = () => {
+      cachedCoords = null;
+      getCurrentCoords().catch(() => undefined); // si falla, el error se muestra al registrar
+    };
+    getCurrentCoords().catch(() => undefined);
+    const interval = setInterval(refresh, LOCATION_REFRESH_MS);
+    return () => clearInterval(interval);
+  }, [pageVisible]);
+
+  useEffect(() => {
+    return () => {
+      if (pinResultTimeoutRef.current) clearTimeout(pinResultTimeoutRef.current);
+    };
+  }, []);
+
+  // La alerta de error toma el foco: Enter/Espacio la cierra y el Enter de
+  // la persona siguiente no vuelve a registrar sin querer.
+  useEffect(() => {
+    if (pinError !== null) alertButtonRef.current?.focus();
+  }, [pinError]);
+
+  function dismissPinError() {
+    setPinError(null);
+  }
+
+  function pressKey(key: string) {
+    if (pinLoading) return;
+    if (key === 'ABC') return setLettersKeyboard(true);
+    if (key === 'DEL') return setIdentifier((current) => current.slice(0, -1));
+    setIdentifier((current) => (current.length >= MAX_IDENTIFIER_LENGTH ? current : current + key));
+  }
 
   async function submitPin() {
+    const value = identifier.trim();
+    // Candado real contra el doble toque (el boton deshabilitado tarda un render en aplicar).
+    if (!value || pinSubmittingRef.current) return;
+    pinSubmittingRef.current = true;
+    if (pinResultTimeoutRef.current) clearTimeout(pinResultTimeoutRef.current);
     setPinLoading(true);
     setPinError(null);
     setPinMessage(null);
     try {
-      const coords = await getCurrentCoords();
-      const photo = cameraReady ? capturePhoto(0.5) : null;
-      const result = await kioskClock({ ...coords, identifier, imageBase64: photo ?? undefined });
-      setPinMessage(`${result.fullName}: ${LOG_TYPE_LABELS[result.logType]} a las ${new Date(result.loggedAt).toLocaleTimeString()}`);
+      // Para registrar debe verse el rostro: el servidor lo busca en la foto y
+      // lo compara con el rostro enrolado de quien digito su cedula/codigo.
+      if (!cameraReady) {
+        throw new Error('Se necesita la camara para registrar. Permite el uso de la camara en el navegador.');
+      }
+      // La ubicacion (ya lista en segundo plano) y la foto se piden a la vez.
+      const [coords, photo] = await Promise.all([getCurrentCoords(), Promise.resolve(capturePhoto(0.4))]);
+      if (!photo) throw new Error('No se pudo tomar la foto. Mira a la camara e intenta de nuevo.');
+      const result = await kioskClock({ ...coords, identifier: value, imageBase64: photo });
+      setPinMessage(`${result.fullName}: ${markLabel(result)} a las ${formatTime(result.loggedAt)}`);
       setIdentifier('');
     } catch (err) {
-      setPinError((err as Error).message);
+      setPinError((err as Error).message || 'No se pudo registrar. Intenta de nuevo.');
     } finally {
       setPinLoading(false);
+      pinSubmittingRef.current = false;
+      // El resultado no se queda pegado para la siguiente persona.
+      pinResultTimeoutRef.current = setTimeout(() => {
+        setPinMessage(null);
+        setPinError(null);
+      }, PIN_RESULT_VISIBLE_MS);
     }
   }
 
+  // Teclado fisico (por si el kiosco es un computador): numeros, Borrar y Enter
+  // funcionan igual que los botones de la pantalla.
+  const submitPinRef = useRef(submitPin);
+  submitPinRef.current = submitPin;
+  useEffect(() => {
+    if (lettersKeyboard) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (pinError !== null || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (/^[0-9]$/.test(e.key)) pressKey(e.key);
+      else if (e.key === 'Backspace') pressKey('DEL');
+      else if (e.key === 'Enter') submitPinRef.current();
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lettersKeyboard, pinError, pinLoading]);
+
   // ---- Render ----
 
-  if (showPinMode) {
-    return (
-      <main className="flex min-h-screen flex-col items-center bg-surface-page p-6">
-        <div className="w-full max-w-sm">
-          <button
-            type="button"
-            onClick={() => setShowPinMode(false)}
-            className="mb-4 text-sm font-semibold text-ink hover:underline"
-          >
-            &lsaquo; Volver al reconocimiento facial
-          </button>
-          <h1 className="text-lg font-bold text-ink">Marcar con cedula, codigo o PIN</h1>
-
-          {cameraReady && (
-            <div className="mx-auto mt-4 h-24 w-24 overflow-hidden rounded-full bg-black">
-              <video ref={videoRef} muted playsInline className="h-full w-full object-cover" />
-            </div>
-          )}
-
-          <label className="mt-6 block text-xs font-semibold text-ink-muted">Cedula, codigo de empleado o PIN</label>
-          <input
-            value={identifier}
-            onChange={(e) => setIdentifier(e.target.value.toUpperCase())}
-            placeholder="Digita cualquiera de los 3"
-            onKeyDown={(e) => e.key === 'Enter' && submitPin()}
-            // Numerico por defecto (cedula y PIN son numericos, el caso mas
-            // comun); el teclado tactil trae su propio boton para pasar a
-            // letras si hace falta para un codigo como "ADM001".
-            inputMode="numeric"
-            className="mt-1 w-full rounded-lg border border-line-axis bg-surface-card px-3 py-2.5 text-sm text-ink placeholder:text-ink-muted focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-100"
-          />
-
-          {pinError && <p className="mt-4 rounded-lg bg-red-50 px-3 py-2 text-center text-sm text-red-700">{pinError}</p>}
-          {pinMessage && <p className="mt-4 rounded-lg bg-emerald-50 px-3 py-2 text-center text-sm text-emerald-700">{pinMessage}</p>}
-
-          <button
-            type="button"
-            onClick={submitPin}
-            disabled={pinLoading || !identifier}
-            className="mt-5 w-full rounded-lg bg-ink py-3.5 text-sm font-bold text-white disabled:opacity-50"
-          >
-            {pinLoading ? 'Registrando...' : 'Registrar'}
-          </button>
-        </div>
-      </main>
-    );
-  }
-
   return (
-    <main className="relative flex min-h-screen flex-col items-center justify-center gap-2 bg-surface-page p-6">
+    <main className="relative flex h-screen flex-col bg-white text-slate-900">
       <Link
         href="/login"
-        className="absolute right-4 top-4 rounded-full bg-surface-card px-3.5 py-1.5 text-xs font-semibold text-ink-secondary shadow-sm hover:text-ink"
+        className="absolute right-4 top-3 z-10 rounded-full bg-slate-100 px-3.5 py-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900"
       >
         Iniciar sesion
       </Link>
 
-      <h1 className="text-xl font-bold text-ink">Cerberus</h1>
-      <p className="mb-2 text-sm text-ink-muted">Ubicate frente a la camara para marcar tu asistencia</p>
-
-      {cameraError ? (
-        <div className="rounded-lg bg-red-50 px-4 py-3 text-center text-sm text-red-700">{cameraError}</div>
-      ) : locationError ? (
-        <div className="flex flex-col items-center gap-3">
-          <p className="max-w-sm text-center text-sm text-red-700">{locationError}</p>
-          <button type="button" onClick={initialize} className="rounded-lg bg-ink px-6 py-3 text-sm font-bold text-white">
-            Reintentar
-          </button>
+      <div className="mx-auto flex min-h-0 w-full flex-1 flex-col items-center justify-evenly px-5 py-2.5">
+        <div className="flex flex-col items-center gap-0.5">
+          <h1 className="text-lg font-bold">Cerberus</h1>
+          <p className="px-2 text-center text-[11px] text-slate-600">Mira a la camara y digita tu cedula, tu codigo o tu PIN</p>
         </div>
-      ) : (
-        <>
-          <div
-            className="h-64 w-64 overflow-hidden rounded-full border-4 bg-black transition-colors"
-            style={{ borderColor: FRAME_COLOR[kioskState] }}
-          >
-            <video ref={videoRef} muted playsInline className="h-full w-full object-cover" />
+
+        <div className="overflow-hidden rounded-2xl bg-black" style={{ width: pinCameraSize, height: pinCameraSize }}>
+          {cameraError ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-3 text-center text-xs text-slate-300">
+              {cameraError}
+            </div>
+          ) : (
+            <video ref={videoRef} muted playsInline className="h-full w-full -scale-x-100 object-cover" />
+          )}
+        </div>
+
+        <div className="flex w-full max-w-[380px] flex-col gap-1.5">
+          <div className="mb-0.5 flex items-center justify-between">
+            <label htmlFor="kiosk-identifier" className="text-[11px] font-semibold text-slate-500">
+              Cedula, codigo de empleado o PIN
+            </label>
+            {lettersKeyboard && (
+              <button
+                type="button"
+                onClick={() => setLettersKeyboard(false)}
+                aria-label="Volver a los numeros"
+                className="rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-700"
+              >
+                123
+              </button>
+            )}
           </div>
 
-          <p className="mt-3 text-base font-bold text-ink">{STATUS_LABEL[kioskState]}</p>
-          {statusDetail && kioskState === 'DETECTING' && <p className="max-w-xs text-center text-xs text-ink-secondary">{statusDetail}</p>}
-          {resultMessage && (
-            <p
-              className={`max-w-xs text-center text-sm font-semibold ${
-                resultTone === 'success' ? 'text-emerald-700' : resultTone === 'warning' ? 'text-amber-700' : 'text-red-700'
-              }`}
-            >
-              {resultMessage}
-            </p>
+          {lettersKeyboard ? (
+            // Solo para codigos con letras ("ADM001"): teclado del equipo.
+            <input
+              id="kiosk-identifier"
+              value={identifier}
+              onChange={(e) => setIdentifier(e.target.value.toUpperCase().slice(0, MAX_IDENTIFIER_LENGTH))}
+              onKeyDown={(e) => e.key === 'Enter' && submitPin()}
+              placeholder="Escribe tu codigo"
+              autoFocus
+              autoCapitalize="characters"
+              autoComplete="off"
+              autoCorrect="off"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-[15px] text-slate-900 placeholder:text-slate-400 focus:border-slate-500 focus:outline-none"
+            />
+          ) : (
+            <>
+              <div
+                id="kiosk-identifier"
+                role="textbox"
+                aria-readonly="true"
+                aria-label={identifier ? `Digitado: ${identifier}` : 'Nada digitado aun'}
+                className="flex min-h-[46px] w-full items-center justify-center rounded-lg border border-slate-400 bg-white px-3 py-2"
+              >
+                {identifier ? (
+                  <span className="truncate text-2xl font-bold tracking-[2px] text-slate-900">{identifier}</span>
+                ) : (
+                  <span className="text-sm text-slate-400">Digita con los numeros de abajo</span>
+                )}
+              </div>
+              <div className="mt-0.5 flex w-full flex-col gap-2">
+                {KEYPAD_ROWS.map((row) => (
+                  <div key={row.join('')} className="flex gap-2">
+                    {row.map((key) => {
+                      const isAction = key === 'ABC' || key === 'DEL';
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          style={{ height: keypadKeyHeight }}
+                          onClick={() => pressKey(key)}
+                          onContextMenu={(e) => {
+                            if (key !== 'DEL') return;
+                            e.preventDefault();
+                            setIdentifier('');
+                          }}
+                          aria-label={key === 'DEL' ? 'Borrar' : key === 'ABC' ? 'Usar teclado de letras' : key}
+                          className={`flex flex-1 select-none items-center justify-center rounded-[10px] border transition-colors active:bg-slate-200 ${
+                            isAction
+                              ? 'border-slate-200 bg-slate-200 text-sm font-bold text-slate-700'
+                              : 'border-slate-300 bg-white text-2xl font-bold text-slate-900'
+                          }`}
+                        >
+                          {key === 'DEL' ? 'Borrar' : key}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            </>
           )}
+        </div>
+
+        <div className="flex w-full flex-col items-center gap-1">
+          {/* Espacio reservado: el resultado aparece sin mover el teclado ni el boton. */}
+          <div className="flex min-h-[36px] items-center justify-center px-2" aria-live="polite">
+            {pinMessage && <p className="text-center text-[15px] font-bold text-emerald-700">{pinMessage}</p>}
+          </div>
 
           <button
             type="button"
-            onClick={handleManualCapture}
-            disabled={isProcessing || !cameraReady}
-            className="mt-3 rounded-lg bg-ink px-8 py-3.5 text-sm font-bold text-white disabled:bg-slate-400"
+            onClick={submitPin}
+            disabled={pinLoading || !identifier.trim()}
+            className="rounded-lg bg-slate-900 px-7 py-2.5 text-base font-bold text-white disabled:opacity-50"
           >
-            {kioskState === 'CAPTURING' || kioskState === 'PROCESSING' ? 'Procesando...' : 'Capturar manualmente'}
+            {pinLoading ? 'Registrando...' : 'Registrar'}
           </button>
-        </>
-      )}
+        </div>
+      </div>
 
-      <button type="button" onClick={() => setShowPinMode(true)} className="mt-5 text-xs text-ink-muted underline">
-        Usar codigo y PIN
-      </button>
+      {/* Los errores del registro salen como una alerta grande al centro de la
+          pantalla: imposible no verla. Se cierra con el boton o sola a los
+          pocos segundos, para que no le quede abierta a la siguiente persona. */}
+      {pinError !== null && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-6" onClick={dismissPinError}>
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="kiosk-alert-title"
+            aria-describedby="kiosk-alert-message"
+            className="flex w-full max-w-[380px] flex-col items-center gap-2.5 rounded-2xl bg-white p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex h-14 w-14 items-center justify-center rounded-full bg-red-100 text-3xl font-extrabold text-red-700">!</div>
+            <h2 id="kiosk-alert-title" className="text-center text-[19px] font-extrabold text-slate-900">
+              No se pudo registrar
+            </h2>
+            <p id="kiosk-alert-message" className="text-center text-base leading-[22px] text-slate-700">
+              {pinError}
+            </p>
+            <button
+              ref={alertButtonRef}
+              type="button"
+              onClick={dismissPinError}
+              className="mt-2 w-full rounded-[10px] bg-slate-900 py-3.5 text-base font-bold text-white"
+            >
+              Entendido
+            </button>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

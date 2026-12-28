@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 /**
  * Maneja el ciclo de vida de un stream de camara frontal (pedir permiso,
@@ -11,10 +11,20 @@ import { useEffect, useRef, useState } from 'react';
  * continuo con distintas calidades por foto).
  */
 export function useCameraStream() {
-  const videoRef = useRef<HTMLVideoElement>(null);
+  // Ref "de callback": si el <video> se desmonta y se vuelve a montar (p. ej.
+  // el kiosco cambia de modo), el nuevo elemento recibe la camara de nuevo.
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const videoRef = useCallback((el: HTMLVideoElement | null) => {
+    videoElRef.current = el;
+    if (el && streamRef.current && el.srcObject !== streamRef.current) {
+      el.srcObject = streamRef.current;
+      el.play().catch(() => undefined);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -26,9 +36,9 @@ export function useCameraStream() {
           return;
         }
         streamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play();
+        if (videoElRef.current) {
+          videoElRef.current.srcObject = stream;
+          await videoElRef.current.play();
         }
         setReady(true);
       } catch {
@@ -44,7 +54,7 @@ export function useCameraStream() {
 
   /** Captura el frame actual del video como JPEG base64 (data URL). `quality` va de 0 a 1. */
   function capturePhoto(quality = 0.9): string | null {
-    const video = videoRef.current;
+    const video = videoElRef.current;
     if (!video || video.videoWidth === 0) return null;
     const canvas = document.createElement('canvas');
     canvas.width = video.videoWidth;
