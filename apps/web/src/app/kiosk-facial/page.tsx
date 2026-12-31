@@ -28,7 +28,8 @@ function formatTime(iso: string): string {
 
 // Todo configurable en un solo lugar, igual que en el kiosco movil.
 const MAX_IDENTIFIER_LENGTH = 20;
-const PIN_RESULT_VISIBLE_MS = 7000; // cuanto queda en pantalla el resultado del registro por cedula/codigo/PIN
+const PIN_ERROR_VISIBLE_MS = 8000; // el error queda mas tiempo, para que se alcance a leer
+const PIN_SUCCESS_VISIBLE_MS = 5000; // el registro exitoso se cierra solo rapido para no hacer esperar a la fila
 const LOCATION_TIMEOUT_MS = 12000; // tope de espera por una posicion nueva
 const LOCATION_CACHE_MS = 2 * 60_000; // el kiosco es una terminal fija: la ultima posicion sirve un rato
 const LOCATION_REFRESH_MS = 90_000; // cada cuanto se refresca la posicion en segundo plano
@@ -42,6 +43,62 @@ const KEYPAD_ROWS = [
 ];
 
 type Coords = { latitude: number; longitude: number };
+
+type MarkResult =
+  | { tone: 'success'; fullName: string; label: string; time: string }
+  | { tone: 'error'; message: string };
+
+const TONE_STYLE = {
+  success: { color: '#047857', soft: '#d1fae5', symbol: '✓', title: 'Registro exitoso', button: 'Listo' },
+  error: { color: '#b91c1c', soft: '#fee2e2', symbol: '!', title: 'No se pudo registrar', button: 'Entendido' },
+} as const;
+
+/**
+ * Ventana grande al centro de la pantalla para el resultado de un registro
+ * (exitoso o fallido): imposible no verla desde lejos. Verde con el nombre y
+ * la hora cuando salio bien; roja con el motivo cuando no. Igual que la de la
+ * app Staff (apps/mobile/src/screens/KioskScreen.tsx).
+ */
+function ResultModal({ result, onClose, buttonRef }: { result: MarkResult; onClose: () => void; buttonRef: React.RefObject<HTMLButtonElement> }) {
+  const tone = TONE_STYLE[result.tone];
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-6" onClick={onClose}>
+      <div
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="kiosk-alert-title"
+        className="flex w-full max-w-[440px] flex-col items-center gap-2.5 rounded-[20px] bg-white px-6 py-7"
+        style={{ borderTop: `10px solid ${tone.color}` }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex h-24 w-24 items-center justify-center rounded-full text-[56px] font-extrabold leading-none" style={{ backgroundColor: tone.soft, color: tone.color }}>
+          {tone.symbol}
+        </div>
+        <h2 id="kiosk-alert-title" className="text-center text-[26px] font-extrabold" style={{ color: tone.color }}>
+          {tone.title}
+        </h2>
+        {result.tone === 'success' ? (
+          <>
+            <p className="mt-1 text-center text-2xl font-extrabold text-slate-900">{result.fullName}</p>
+            <p className="text-center text-[19px] font-semibold text-slate-700">{result.label}</p>
+            <p className="text-center text-[40px] font-extrabold tracking-wide text-slate-900">{result.time}</p>
+          </>
+        ) : (
+          <p className="text-center text-xl leading-7 text-slate-800">{result.message}</p>
+        )}
+        <button
+          ref={buttonRef}
+          type="button"
+          onClick={onClose}
+          className="mt-2.5 w-full rounded-xl py-4 text-lg font-extrabold text-white"
+          style={{ backgroundColor: tone.color }}
+        >
+          {tone.button}
+        </button>
+      </div>
+    </div>
+  );
+}
 
 let cachedCoords: { coords: Coords; at: number } | null = null;
 
@@ -117,7 +174,7 @@ export default function KioskFacialPage() {
   // ---- Un solo campo: cedula, codigo de empleado, O PIN, cualquiera de los
   // tres identifica. ----
   const [identifier, setIdentifier] = useState('');
-  const [pinMessage, setPinMessage] = useState<string | null>(null);
+  const [pinSuccess, setPinSuccess] = useState<MarkResult | null>(null);
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinLoading, setPinLoading] = useState(false);
   // Por defecto se digita con los numeros de la propia pantalla (cedula y
@@ -146,14 +203,18 @@ export default function KioskFacialPage() {
     };
   }, []);
 
-  // La alerta de error toma el foco: Enter/Espacio la cierra y el Enter de
+  // La ventana de resultado toma el foco: Enter/Espacio la cierra y el Enter de
   // la persona siguiente no vuelve a registrar sin querer.
   useEffect(() => {
-    if (pinError !== null) alertButtonRef.current?.focus();
-  }, [pinError]);
+    if (pinError !== null || pinSuccess !== null) alertButtonRef.current?.focus();
+  }, [pinError, pinSuccess]);
 
   function dismissPinError() {
     setPinError(null);
+  }
+
+  function dismissPinSuccess() {
+    setPinSuccess(null);
   }
 
   function pressKey(key: string) {
@@ -171,7 +232,8 @@ export default function KioskFacialPage() {
     if (pinResultTimeoutRef.current) clearTimeout(pinResultTimeoutRef.current);
     setPinLoading(true);
     setPinError(null);
-    setPinMessage(null);
+    setPinSuccess(null);
+    let succeeded = false;
     try {
       // Para registrar debe verse el rostro: el servidor lo busca en la foto y
       // lo compara con el rostro enrolado de quien digito su cedula/codigo.
@@ -182,7 +244,8 @@ export default function KioskFacialPage() {
       const [coords, photo] = await Promise.all([getCurrentCoords(), Promise.resolve(capturePhoto(0.4))]);
       if (!photo) throw new Error('No se pudo tomar la foto. Mira a la camara e intenta de nuevo.');
       const result = await kioskClock({ ...coords, identifier: value, imageBase64: photo });
-      setPinMessage(`${result.fullName}: ${markLabel(result)} a las ${formatTime(result.loggedAt)}`);
+      setPinSuccess({ tone: 'success', fullName: result.fullName, label: markLabel(result), time: formatTime(result.loggedAt) });
+      succeeded = true;
       setIdentifier('');
     } catch (err) {
       setPinError((err as Error).message || 'No se pudo registrar. Intenta de nuevo.');
@@ -191,9 +254,9 @@ export default function KioskFacialPage() {
       pinSubmittingRef.current = false;
       // El resultado no se queda pegado para la siguiente persona.
       pinResultTimeoutRef.current = setTimeout(() => {
-        setPinMessage(null);
+        setPinSuccess(null);
         setPinError(null);
-      }, PIN_RESULT_VISIBLE_MS);
+      }, succeeded ? PIN_SUCCESS_VISIBLE_MS : PIN_ERROR_VISIBLE_MS);
     }
   }
 
@@ -204,7 +267,7 @@ export default function KioskFacialPage() {
   useEffect(() => {
     if (lettersKeyboard) return;
     function onKeyDown(e: KeyboardEvent) {
-      if (pinError !== null || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (pinError !== null || pinSuccess !== null || e.ctrlKey || e.metaKey || e.altKey) return;
       if (/^[0-9]$/.test(e.key)) pressKey(e.key);
       else if (e.key === 'Backspace') pressKey('DEL');
       else if (e.key === 'Enter') submitPinRef.current();
@@ -212,7 +275,7 @@ export default function KioskFacialPage() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lettersKeyboard, pinError, pinLoading]);
+  }, [lettersKeyboard, pinError, pinSuccess, pinLoading]);
 
   // ---- Render ----
 
@@ -322,11 +385,6 @@ export default function KioskFacialPage() {
         </div>
 
         <div className="flex w-full flex-col items-center gap-1">
-          {/* Espacio reservado: el resultado aparece sin mover el teclado ni el boton. */}
-          <div className="flex min-h-[36px] items-center justify-center px-2" aria-live="polite">
-            {pinMessage && <p className="text-center text-[15px] font-bold text-emerald-700">{pinMessage}</p>}
-          </div>
-
           <button
             type="button"
             onClick={submitPin}
@@ -338,36 +396,14 @@ export default function KioskFacialPage() {
         </div>
       </div>
 
-      {/* Los errores del registro salen como una alerta grande al centro de la
-          pantalla: imposible no verla. Se cierra con el boton o sola a los
-          pocos segundos, para que no le quede abierta a la siguiente persona. */}
-      {pinError !== null && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-6" onClick={dismissPinError}>
-          <div
-            role="alertdialog"
-            aria-modal="true"
-            aria-labelledby="kiosk-alert-title"
-            aria-describedby="kiosk-alert-message"
-            className="flex w-full max-w-[380px] flex-col items-center gap-2.5 rounded-2xl bg-white p-6"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex h-14 w-14 items-center justify-center rounded-full bg-red-100 text-3xl font-extrabold text-red-700">!</div>
-            <h2 id="kiosk-alert-title" className="text-center text-[19px] font-extrabold text-slate-900">
-              No se pudo registrar
-            </h2>
-            <p id="kiosk-alert-message" className="text-center text-base leading-[22px] text-slate-700">
-              {pinError}
-            </p>
-            <button
-              ref={alertButtonRef}
-              type="button"
-              onClick={dismissPinError}
-              className="mt-2 w-full rounded-[10px] bg-slate-900 py-3.5 text-base font-bold text-white"
-            >
-              Entendido
-            </button>
-          </div>
-        </div>
+      {/* El resultado del registro (exitoso o fallido) sale como una ventana
+          grande al centro de la pantalla: imposible no verla. Se cierra con el
+          boton o sola a los pocos segundos, para que no le quede abierta a la
+          siguiente persona. */}
+      {pinError !== null ? (
+        <ResultModal result={{ tone: 'error', message: pinError }} onClose={dismissPinError} buttonRef={alertButtonRef} />
+      ) : (
+        pinSuccess && <ResultModal result={pinSuccess} onClose={dismissPinSuccess} buttonRef={alertButtonRef} />
       )}
     </main>
   );
