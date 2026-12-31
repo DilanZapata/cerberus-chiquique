@@ -201,7 +201,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         )}
       </AnimatePresence>
 
-      <div className="flex min-h-screen flex-1 flex-col">
+      <div className="flex min-h-screen min-w-0 flex-1 flex-col">
         <header className="flex items-center gap-3 border-b border-line-hair bg-surface-card px-4 py-3 lg:hidden">
           <button onClick={() => setMobileOpen(true)} className="rounded-md p-1.5 text-ink-secondary hover:bg-surface-page">
             <Menu size={20} />

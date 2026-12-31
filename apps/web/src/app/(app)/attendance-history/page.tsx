@@ -7,6 +7,7 @@ import { PageHeader } from '@/components/ui/PageHeader';
 import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
+import { KioskAttemptsPanel } from '@/components/KioskAttemptsPanel';
 import { Employee, getEmployees, getTimeLogHistory, photoUrl, TimeLogHistoryEntry } from '@/lib/api';
 
 const inputClass =
@@ -47,6 +48,7 @@ export default function AttendanceHistoryPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [previewPhoto, setPreviewPhoto] = useState<string | null>(null);
+  const [mode, setMode] = useState<'marks' | 'requests'>('marks');
 
   useEffect(() => {
     getEmployees().then((list) => {
@@ -72,6 +74,36 @@ export default function AttendanceHistoryPage() {
         subtitle="Cada marca de entrada/salida con la hora, el metodo usado, las coordenadas GPS (si aplica) y la foto de evidencia. Esta vista es solo de lectura — para corregir una hora equivocada o revisar llegadas tarde y demas novedades, usa 'Corregir marcas y novedades'."
       />
 
+      <div className="inline-flex rounded-lg border border-line-axis bg-surface-card p-1 text-sm font-medium">
+        {([
+          ['marks', 'Marcas registradas'],
+          ['requests', 'Todas las solicitudes al kiosco'],
+        ] as const).map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            onClick={() => setMode(value)}
+            className={`rounded-md px-4 py-1.5 transition-colors ${
+              mode === value ? 'bg-ink text-white' : 'text-ink-secondary hover:text-ink'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {mode === 'requests' && (
+        <p className="-mt-3 text-sm text-ink-muted">
+          Incluye lo que quedó rechazado (cédula incorrecta, fuera de la sede, marca repetida…), lo que respondió el sistema y desde qué IP
+          y aparato se hizo.
+        </p>
+      )}
+
+      {mode === 'requests' ? (
+        employees.length > 0 && (
+          <KioskAttemptsPanel employees={employees} initialEmployeeId="" initialFrom={from} initialTo={to} />
+        )
+      ) : (
+      <>
       <Card className="p-5">
         <div className="flex flex-wrap items-end gap-3">
           <div className="min-w-[220px] flex-1">
@@ -201,6 +233,9 @@ export default function AttendanceHistoryPage() {
           </table>
         )}
       </Card>
+
+      </>
+      )}
 
       {previewPhoto && (
         <div

@@ -178,6 +178,7 @@ model Company {
   emailSettings        EmailSettings?
   notificationLogs     NotificationLog[]
   auditLogs            AuditLog[]
+  kioskAttempts        KioskAttempt[]
 
   @@map("companies")
 }
@@ -267,6 +268,7 @@ model User {
   shifts             Shift[]
   shiftPatternAssignments UserShiftPatternAssignment[]
   timeLogs           TimeLog[]        @relation("TimeLogsOfUser")
+  kioskAttempts      KioskAttempt[]
   manualTimeLogs     TimeLog[]        @relation("TimeLogsCreatedBy")
   novelties          Novelty[]        @relation("NoveltiesOfUser")
   reviewedNovelties  Novelty[]        @relation("NoveltiesReviewedBy")
@@ -843,4 +845,47 @@ model AuditLog {
 
   @@index([entity, entityId])
   @@map("audit_log")
+}
+
+/// Cada solicitud que llega a una ruta de marcacion del kiosco (por cedula/codigo/PIN
+/// o por rostro): quien la hizo, que se le respondio y por que. Se guardan TODAS,
+/// tambien las rechazadas, que no dejan ninguna marca en `time_logs`.
+model KioskAttempt {
+  id              String   @id @default(uuid())
+  companyId       String?  @map("company_id")
+  userId          String?  @map("user_id")
+  /// CODE = cedula/codigo/PIN digitado; FACE = reconocimiento facial.
+  channel         String
+  /// CEDULA | CODIGO | PIN | NO_ENCONTRADO | ROSTRO
+  identifierKind  String   @map("identifier_kind")
+  /// Lo digitado: completo si fue cedula/codigo; enmascarado si fue un PIN o no se encontro.
+  identifierShown String?  @map("identifier_shown")
+  /// SUCCESS | REJECTED | ERROR
+  outcome         String
+  httpStatus      Int      @map("http_status")
+  /// Lo que el sistema le respondio a la persona.
+  responseMessage String   @map("response_message")
+  logType         TimeLogType? @map("log_type")
+  loggedAt        DateTime? @map("logged_at")
+  workSiteName    String?  @map("work_site_name")
+  latitude        Float?
+  longitude       Float?
+  faceCheck       String?  @map("face_check")
+  faceDistance    Float?   @map("face_distance")
+  hasPhoto        Boolean  @default(false) @map("has_photo")
+  /// IP desde la que llego la solicitud (ya descontado el proxy de Dokploy) y el navegador/app que la envio.
+  ipAddress       String?  @map("ip_address")
+  /// Cadena original X-Forwarded-For, para poder comprobar que ipAddress es la correcta.
+  forwardedFor    String?  @map("forwarded_for")
+  userAgent       String?  @map("user_agent")
+  durationMs      Int      @map("duration_ms")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  company Company? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([companyId, createdAt])
+  @@index([userId, createdAt])
+  @@index([companyId, ipAddress])
+  @@map("kiosk_attempts")
 }

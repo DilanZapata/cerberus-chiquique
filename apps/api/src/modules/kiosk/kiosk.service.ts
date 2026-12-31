@@ -18,8 +18,28 @@ import { checkRecentSelfServiceMark, duplicateGuardMessage, withUserRegistration
 import { NoveltiesService } from '../novelties/novelties.service';
 import { FaceRecognitionService, FaceVerification } from '../face-recognition/face-recognition.service';
 import { AttendanceAlertService } from '../notifications/attendance-alert.service';
+import { ATTEMPT_LOG_LABELS, ATTEMPT_REST_LABELS, errorMessageOf, RequestMeta, saveAttemptRow } from '../../common/utils/attempt-log.util';
 import { KioskClockDto } from './dto/kiosk-clock.dto';
 import { KioskFaceClockDto } from './dto/kiosk-face-clock.dto';
+
+/** Datos que se van conociendo durante una solicitud y que se guardan junto con su resultado (ver KioskService.withAttemptLog). */
+interface AttemptContext {
+  companyId?: string | null;
+  userId?: string;
+  workSiteName?: string;
+  identifierKind?: 'CEDULA' | 'CODIGO' | 'PIN' | 'NO_ENCONTRADO' | 'ROSTRO';
+  identifierShown?: string | null;
+  faceCheck?: string | null;
+  faceDistance?: number | null;
+  hasPhoto?: boolean;
+}
+
+/** Un PIN (o algo que no se encontro) no se guarda completo: solo los ultimos 3 caracteres, para poder ayudar a quien se equivoco sin exponer un PIN. */
+function maskIdentifier(value: string): string {
+  const clean = value.trim();
+  if (clean.length <= 3) return '•'.repeat(clean.length);
+  return '•'.repeat(clean.length - 3) + clean.slice(-3);
+}
 
 @Injectable()
 export class KioskService {
@@ -51,6 +71,89 @@ export class KioskService {
     });
   }
 
+  /** Sede mas cercana aunque quede fuera de su radio: solo para atribuir a una empresa el intento fallido de alguien que no esta en ninguna sede. */
+  private async nearestCompanyId(latitude: number, longitude: number): Promise<string | null> {
+    const candidates = await this.prisma.workSite.findMany({
+      where: { latitude: { not: null }, longitude: { not: null } },
+    });
+    let best: { companyId: string; distance: number } | null = null;
+    for (const site of candidates) {
+      const distance = haversineDistanceMeters(latitude, longitude, site.latitude!.toNumber(), site.longitude!.toNumber());
+      if (!best || distance < best.distance) best = { companyId: site.companyId, distance };
+    }
+    return best?.companyId ?? null;
+  }
+
+  /**
+   * Corre una solicitud del kiosco y guarda SIEMPRE su resultado (exitoso o
+   * rechazado) con lo que el sistema le respondio a la persona. El guardado
+   * es "mejor esfuerzo" y sin `await`: nunca demora ni tumba la respuesta.
+   */
+  private async withAttemptLog<T extends { logType: TimeLogType; loggedAt: Date; breakIsRest?: boolean }>(
+    channel: 'CODE' | 'FACE',
+    dto: { latitude: number; longitude: number; imageBase64?: string },
+    meta: RequestMeta | undefined,
+    run: (ctx: AttemptContext) => Promise<T>,
+  ): Promise<T> {
+    const startedAt = Date.now();
+    const ctx: AttemptContext = { hasPhoto: Boolean(dto.imageBase64) };
+    try {
+      const result = await run(ctx);
+      const label = (result.breakIsRest ? ATTEMPT_REST_LABELS[result.logType] : undefined) ?? ATTEMPT_LOG_LABELS[result.logType];
+      void this.saveAttempt(channel, dto, meta, ctx, startedAt, {
+        outcome: 'SUCCESS',
+        httpStatus: 201,
+        responseMessage: label,
+        logType: result.logType,
+        loggedAt: result.loggedAt,
+      });
+      return result;
+    } catch (err) {
+      const { status, message } = errorMessageOf(err);
+      void this.saveAttempt(channel, dto, meta, ctx, startedAt, {
+        outcome: status >= 500 ? 'ERROR' : 'REJECTED',
+        httpStatus: status,
+        responseMessage: message,
+      });
+      throw err;
+    }
+  }
+
+  private async saveAttempt(
+    channel: 'CODE' | 'FACE',
+    dto: { latitude: number; longitude: number },
+    meta: RequestMeta | undefined,
+    ctx: AttemptContext,
+    startedAt: number,
+    result: { outcome: string; httpStatus: number; responseMessage: string; logType?: TimeLogType; loggedAt?: Date },
+  ): Promise<void> {
+    let companyId = ctx.companyId ?? null;
+    // Sin sede cerca no se sabe de que empresa es: se atribuye a la de la sede mas cercana.
+    if (!companyId && !ctx.userId) companyId = await this.nearestCompanyId(dto.latitude, dto.longitude).catch(() => null);
+    await saveAttemptRow(this.prisma, this.logger, {
+      companyId,
+      userId: ctx.userId ?? null,
+      channel,
+      identifierKind: ctx.identifierKind ?? (channel === 'FACE' ? 'ROSTRO' : 'NO_ENCONTRADO'),
+      identifierShown: ctx.identifierShown ?? null,
+      outcome: result.outcome,
+      httpStatus: result.httpStatus,
+      responseMessage: result.responseMessage,
+      logType: result.logType ?? null,
+      loggedAt: result.loggedAt ?? null,
+      workSiteName: ctx.workSiteName ?? null,
+      latitude: dto.latitude,
+      longitude: dto.longitude,
+      faceCheck: ctx.faceCheck ?? null,
+      faceDistance: ctx.faceDistance ?? null,
+      hasPhoto: ctx.hasPhoto ?? false,
+      ipAddress: meta?.ip ?? null,
+      forwardedFor: meta?.forwardedFor ?? null,
+      userAgent: meta?.userAgent ?? null,
+      durationMs: Date.now() - startedAt,
+    });
+  }
+
   /**
    * Identifica al empleado por UN solo valor que puede ser su cedula, su
    * codigo de empleado, O su PIN. Primero intenta el match exacto y barato
@@ -66,7 +169,10 @@ export class KioskService {
    * de los dos es sin adivinar -- se rechaza explicitamente en vez de
    * marcarle la asistencia a la persona equivocada.
    */
-  private async identifyByCodeOrPin(rawIdentifier: string, companyIds: string[]): Promise<User | null> {
+  private async identifyByCodeOrPin(
+    rawIdentifier: string,
+    companyIds: string[],
+  ): Promise<{ user: User; kind: 'CEDULA' | 'CODIGO' | 'PIN' } | null> {
     // Se tolera lo que la gente realmente teclea: espacios de mas, la cedula
     // con puntos ("1.112.038.485") y el codigo en minusculas ("adm001").
     const identifier = rawIdentifier.trim();
@@ -84,7 +190,10 @@ export class KioskService {
         isActive: true,
       },
     });
-    if (byCode) return byCode;
+    if (byCode) {
+      const typedAsNationalId = variants.some((value) => value === byCode.nationalId);
+      return { user: byCode, kind: typedAsNationalId ? 'CEDULA' : 'CODIGO' };
+    }
 
     // Un PIN siempre son 4 a 6 digitos: si lo digitado no tiene esa forma (ej.
     // una cedula mal escrita) no vale la pena compararlo contra el PIN de
@@ -102,7 +211,7 @@ export class KioskService {
     if (matches.length > 1) {
       throw new UnauthorizedException('Ese PIN coincide con mas de un empleado; marca con tu cedula o codigo en su lugar.');
     }
-    return matches[0] ?? null;
+    return matches[0] ? { user: matches[0], kind: 'PIN' } : null;
   }
 
   /**
@@ -111,7 +220,11 @@ export class KioskService {
    * PIN -- a peticion explicita: ya no se exige cedula/codigo + PIN juntos,
    * cualquiera de los tres por si solo identifica y marca.
    */
-  async clock(dto: KioskClockDto) {
+  async clock(dto: KioskClockDto, meta?: RequestMeta) {
+    return this.withAttemptLog('CODE', dto, meta, (ctx) => this.clockInner(dto, ctx));
+  }
+
+  private async clockInner(dto: KioskClockDto, ctx: AttemptContext) {
     const nearbySites = await this.findNearbyWorkSites(dto.latitude, dto.longitude);
     if (nearbySites.length === 0) {
       throw new BadRequestException(
@@ -120,19 +233,33 @@ export class KioskService {
     }
     const companyIds = [...new Set(nearbySites.map((s) => s.companyId))];
 
-    const user = await this.identifyByCodeOrPin(dto.identifier, companyIds);
-    if (!user) {
+    ctx.companyId = companyIds[0];
+    ctx.identifierKind = 'NO_ENCONTRADO';
+    ctx.identifierShown = maskIdentifier(dto.identifier);
+    const identified = await this.identifyByCodeOrPin(dto.identifier, companyIds);
+    if (!identified) {
       throw new UnauthorizedException('No se encontro ningun empleado con esa cedula, codigo o PIN.');
     }
+    const { user } = identified;
+    ctx.userId = user.id;
+    ctx.companyId = user.companyId;
+    ctx.identifierKind = identified.kind;
+    // La cedula y el codigo no son secretos (los ve cualquier admin en Empleados); el PIN si: va enmascarado.
+    ctx.identifierShown = identified.kind === 'PIN' ? maskIdentifier(dto.identifier) : dto.identifier.trim();
 
     const workSite = nearbySites.find((s) => s.companyId === user.companyId)!;
+    ctx.workSiteName = workSite.name;
     // Con cedula/codigo/PIN la foto es obligatoria y debe verse un rostro: se
     // compara con el rostro enrolado de esa persona (ver registerMark).
-    return this.registerMark(user, workSite, dto.latitude, dto.longitude, dto.imageBase64, { verifyFace: true });
+    return this.registerMark(user, workSite, dto.latitude, dto.longitude, dto.imageBase64, { verifyFace: true }, ctx);
   }
 
   /** Marca la siguiente entrada/salida esperada del empleado, identificado por reconocimiento facial. */
-  async faceClock(dto: KioskFaceClockDto) {
+  async faceClock(dto: KioskFaceClockDto, meta?: RequestMeta) {
+    return this.withAttemptLog('FACE', dto, meta, (ctx) => this.faceClockInner(dto, ctx));
+  }
+
+  private async faceClockInner(dto: KioskFaceClockDto, ctx: AttemptContext) {
     const nearbySites = await this.findNearbyWorkSites(dto.latitude, dto.longitude);
     if (nearbySites.length === 0) {
       throw new BadRequestException(
@@ -140,6 +267,8 @@ export class KioskService {
       );
     }
     const companyIds = [...new Set(nearbySites.map((s) => s.companyId))];
+    ctx.companyId = companyIds[0];
+    ctx.identifierKind = 'ROSTRO';
 
     let match: { userId: string; distance: number } | null = null;
     for (const companyId of companyIds) {
@@ -151,11 +280,14 @@ export class KioskService {
     }
 
     const user = await this.prisma.user.findFirstOrThrow({ where: { id: match.userId, isActive: true } });
+    ctx.userId = user.id;
+    ctx.companyId = user.companyId;
     const workSite = nearbySites.find((s) => s.companyId === user.companyId)!;
+    ctx.workSiteName = workSite.name;
     // La misma foto que se uso para identificar la persona queda como evidencia del marcaje.
     return this.registerMark(user, workSite, dto.latitude, dto.longitude, dto.imageBase64, {
       knownFace: { status: 'MATCH', distance: Math.round(match.distance * 1000) / 1000 },
-    });
+    }, ctx);
   }
 
   /**
@@ -203,6 +335,7 @@ export class KioskService {
     longitude: number,
     imageBase64: string | undefined,
     options: { verifyFace?: boolean; knownFace?: FaceVerification } = {},
+    ctx: AttemptContext = {},
   ) {
     const workSiteId = workSite.id;
     const now = new Date();
@@ -268,6 +401,8 @@ export class KioskService {
         : new BadRequestException('No se pudo leer la foto. Intenta de nuevo, de frente a la camara.');
     }
     const face = faceResult.value;
+    ctx.faceCheck = face.status;
+    ctx.faceDistance = face.distance;
 
     try {
       await withUserRegistrationLock(this.prisma, user.id, async (tx) => {

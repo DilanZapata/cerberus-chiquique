@@ -1,4 +1,6 @@
-import { Body, Controller, Delete, Get, Param, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req } from '@nestjs/common';
+import type { Request } from 'express';
+import { requestMeta } from '../../common/utils/attempt-log.util';
 import { UserRole } from '@prisma/client';
 import { TimeLogsService } from './time-logs.service';
 import { JornadaCierreService } from './jornada-cierre.service';
@@ -52,8 +54,8 @@ export class TimeLogsController {
 
   /** Modo Empleado: marca su propia entrada/salida validando GPS contra su sede asignada. */
   @Post('mobile-clock')
-  mobileClock(@Body() dto: MobileClockDto, @CurrentUser() currentUser: AuthenticatedUser) {
-    return this.timeLogsService.mobileClock(currentUser.id, dto);
+  mobileClock(@Body() dto: MobileClockDto, @CurrentUser() currentUser: AuthenticatedUser, @Req() req: Request) {
+    return this.timeLogsService.mobileClockLogged(currentUser, dto, requestMeta(req));
   }
 
   /** Calculo manual de nomina: carga/reemplaza las marcas de un dia a partir de horas sueltas. */

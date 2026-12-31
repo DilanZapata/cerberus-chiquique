@@ -1,4 +1,5 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { ATTEMPT_LOG_LABELS, errorMessageOf, RequestMeta, saveAttemptRow } from '../../common/utils/attempt-log.util';
 import { Prisma, TimeLogSource, TimeLogType } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { addDays, startOfLocalDay } from '../../common/utils/time.util';
@@ -98,11 +99,62 @@ function buildShiftMarks(
 /** Modo Empleado (autoservicio): marcaje desde el telefono personal, validado por GPS contra la sede asignada. */
 @Injectable()
 export class TimeLogsService {
+  private readonly logger = new Logger(TimeLogsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly noveltiesService: NoveltiesService,
     private readonly attendanceAlertService: AttendanceAlertService,
   ) {}
+
+  /**
+   * Marcacion personal desde la app (GPS) y, SIEMPRE, el registro de lo que
+   * se le pidio al sistema y lo que respondio (exitoso o rechazado). El
+   * guardado es "mejor esfuerzo" y sin `await`: nunca demora la respuesta.
+   */
+  async mobileClockLogged(
+    actor: { id: string; companyId: string },
+    dto: MobileClockDto,
+    meta: RequestMeta,
+  ) {
+    const startedAt = Date.now();
+    const base = {
+      companyId: actor.companyId,
+      userId: actor.id,
+      channel: 'MOBILE',
+      identifierKind: 'SESION',
+      identifierShown: null,
+      latitude: dto.latitude,
+      longitude: dto.longitude,
+      hasPhoto: Boolean(dto.imageBase64),
+      ipAddress: meta.ip,
+      forwardedFor: meta.forwardedFor,
+      userAgent: meta.userAgent,
+    };
+    try {
+      const result = await this.mobileClock(actor.id, dto);
+      void saveAttemptRow(this.prisma, this.logger, {
+        ...base,
+        outcome: 'SUCCESS',
+        httpStatus: 201,
+        responseMessage: `${ATTEMPT_LOG_LABELS[result.logType]} (a ${result.distanceMeters} m de la sede)`,
+        logType: result.logType,
+        loggedAt: result.loggedAt,
+        durationMs: Date.now() - startedAt,
+      });
+      return result;
+    } catch (err) {
+      const { status, message } = errorMessageOf(err);
+      void saveAttemptRow(this.prisma, this.logger, {
+        ...base,
+        outcome: status >= 500 ? 'ERROR' : 'REJECTED',
+        httpStatus: status,
+        responseMessage: message,
+        durationMs: Date.now() - startedAt,
+      });
+      throw err;
+    }
+  }
 
   async mobileClock(userId: string, dto: MobileClockDto) {
     const user = await this.prisma.user.findUniqueOrThrow({

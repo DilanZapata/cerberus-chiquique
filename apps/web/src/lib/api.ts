@@ -1049,6 +1049,64 @@ export function getTimeLogHistory(userId: string, from: string, to: string): Pro
   return apiJson(`/time-logs/history?userId=${userId}&from=${from}&to=${to}`);
 }
 
+// ---- Solicitudes al kiosco (todo lo que se le pidio al sistema y lo que respondio) ----
+
+export interface KioskAttemptRow {
+  id: string;
+  createdAt: string;
+  /** CODE = cedula/codigo/PIN en el kiosco; FACE = rostro en el kiosco; MOBILE = marcacion personal por GPS desde la app. */
+  channel: 'CODE' | 'FACE' | 'MOBILE';
+  identifierKind: 'CEDULA' | 'CODIGO' | 'PIN' | 'NO_ENCONTRADO' | 'ROSTRO' | 'SESION';
+  /** Lo digitado: completo si fue cedula/codigo; enmascarado si fue un PIN o no se encontro. */
+  identifierShown: string | null;
+  outcome: 'SUCCESS' | 'REJECTED' | 'ERROR';
+  httpStatus: number;
+  /** Lo que el sistema le respondio a la persona. */
+  responseMessage: string;
+  logType: 'CHECK_IN' | 'LUNCH_OUT' | 'LUNCH_IN' | 'CHECK_OUT' | null;
+  workSite: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  faceCheck: string | null;
+  faceDistance: number | null;
+  hasPhoto: boolean;
+  ipAddress: string | null;
+  forwardedFor: string | null;
+  userAgent: string | null;
+  durationMs: number;
+  user: { id: string; fullName: string; employeeCode: string } | null;
+}
+
+export interface KioskAttemptsResult {
+  counts: { success: number; rejected: number; error: number };
+  truncated: boolean;
+  items: KioskAttemptRow[];
+}
+
+export interface KioskIpSummary {
+  ip: string;
+  attempts: number;
+  firstSeen: string;
+  lastSeen: string;
+  identifiedPeople: number;
+  people: { userId: string | null; fullName: string; employeeCode: string | null; attempts: number; lastSeen: string }[];
+  userAgents: (string | null)[];
+}
+
+/** `userId` vacio = todos los empleados; 'SIN_IDENTIFICAR' = solo lo que no se pudo atribuir a nadie. */
+export function getKioskAttempts(userId: string, from: string, to: string, outcome: string): Promise<KioskAttemptsResult> {
+  const params = new URLSearchParams({ from, to });
+  if (userId) params.set('userId', userId);
+  if (outcome) params.set('outcome', outcome);
+  return apiJson(`/kiosk-attempts?${params}`);
+}
+
+export function getKioskIps(userId: string, from: string, to: string): Promise<KioskIpSummary[]> {
+  const params = new URLSearchParams({ from, to });
+  if (userId) params.set('userId', userId);
+  return apiJson(`/kiosk-attempts/ips?${params}`);
+}
+
 // ---- Reconocimiento facial ----
 // El procesamiento de fotos ocurre enteramente en nuestro backend (face-api.js
 // + tfjs-node); ninguna foto ni descriptor biometrico sale hacia un tercero.

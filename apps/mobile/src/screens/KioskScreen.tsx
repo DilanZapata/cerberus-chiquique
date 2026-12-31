@@ -44,9 +44,51 @@ const RESULT_DISPLAY_MS = 3500; // cuanto se muestra el resultado (exito/rechazo
 const COOLDOWN_MS = 2500; // pausa corta tras mostrar el resultado antes de reanudar la deteccion
 
 type KioskState = 'INITIALIZING' | 'READY' | 'DETECTING' | 'CAPTURING' | 'PROCESSING' | 'SUCCESS' | 'REJECTED' | 'ERROR' | 'COOLDOWN';
-type ResultTone = 'success' | 'warning' | 'error';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Kiosk'>;
+
+type MarkResult =
+  | { tone: 'success'; fullName: string; label: string; time: string }
+  | { tone: 'warning' | 'error'; message: string };
+
+const TONE_STYLE = {
+  success: { color: '#047857', soft: '#d1fae5', symbol: '✓', title: 'Registro exitoso', button: 'Listo' },
+  warning: { color: '#b45309', soft: '#fef3c7', symbol: '!', title: 'No se pudo registrar', button: 'Entendido' },
+  error: { color: '#b91c1c', soft: '#fee2e2', symbol: '!', title: 'No se pudo registrar', button: 'Entendido' },
+} as const;
+
+/**
+ * Ventana grande al centro de la pantalla para el resultado de un registro
+ * (exitoso o fallido): imposible no verla desde lejos. Verde con el nombre y
+ * la hora cuando salio bien; roja/ambar con el motivo cuando no.
+ */
+function ResultModal({ result, onClose }: { result: MarkResult | null; onClose: () => void }) {
+  const tone = result ? TONE_STYLE[result.tone] : TONE_STYLE.error;
+  return (
+    <Modal visible={result !== null} transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+      <View style={styles.alertBackdrop}>
+        <View style={[styles.alertCard, { borderTopColor: tone.color }]} accessibilityRole="alert">
+          <View style={[styles.alertIcon, { backgroundColor: tone.soft }]}>
+            <Text style={[styles.alertIconText, { color: tone.color }]}>{tone.symbol}</Text>
+          </View>
+          <Text style={[styles.alertTitle, { color: tone.color }]}>{tone.title}</Text>
+          {result?.tone === 'success' ? (
+            <>
+              <Text style={styles.alertName}>{result.fullName}</Text>
+              <Text style={styles.alertAction}>{result.label}</Text>
+              <Text style={styles.alertTime}>{result.time}</Text>
+            </>
+          ) : (
+            <Text style={styles.alertMessage}>{result?.message}</Text>
+          )}
+          <TouchableOpacity style={[styles.alertButton, { backgroundColor: tone.color }]} onPress={onClose}>
+            <Text style={styles.alertButtonText}>{tone.button}</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    </Modal>
+  );
+}
 
 const MAX_IDENTIFIER_LENGTH = 20;
 // Teclado en pantalla del kiosco: botones grandes y siempre visibles, sin
@@ -57,7 +99,8 @@ const KEYPAD_ROWS = [
   ['7', '8', '9'],
   ['ABC', '0', 'DEL'],
 ];
-const PIN_RESULT_VISIBLE_MS = 7000; // cuanto queda en pantalla el resultado del registro por cedula/codigo/PIN
+const PIN_ERROR_VISIBLE_MS = 8000; // el error queda mas tiempo, para que se alcance a leer
+const PIN_SUCCESS_VISIBLE_MS = 5000; // el registro exitoso se cierra solo rapido para no hacer esperar a la fila
 const LOCATION_TIMEOUT_MS = 12000; // tope de espera por una posicion GPS nueva
 const LOCATION_CACHE_MS = 2 * 60_000; // el kiosco es una terminal fija: la ultima posicion sirve un rato
 const LOCATION_REFRESH_MS = 90_000; // cada cuanto se refresca la posicion en segundo plano
@@ -151,8 +194,7 @@ export default function KioskScreen({}: Props) {
 
   const [kioskState, setKioskState] = useState<KioskState>('INITIALIZING');
   const [statusDetail, setStatusDetail] = useState<string | null>(null);
-  const [resultMessage, setResultMessage] = useState<string | null>(null);
-  const [resultTone, setResultTone] = useState<ResultTone | null>(null);
+  const [faceResult, setFaceResult] = useState<MarkResult | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [locationError, setLocationError] = useState<string | null>(null);
   const [showPinMode, setShowPinMode] = useState(true);
@@ -261,8 +303,7 @@ export default function KioskScreen({}: Props) {
       pollTimeoutRef.current = null;
     }
     setKioskState('CAPTURING');
-    setResultMessage(null);
-    setResultTone(null);
+    setFaceResult(null);
 
     try {
       const photo = await cameraRef.current.takePictureAsync({ base64: true, quality: 0.7 });
@@ -270,17 +311,19 @@ export default function KioskScreen({}: Props) {
 
       setKioskState('PROCESSING');
       const result = await kioskFaceClock({ ...coordsRef.current, imageBase64: `data:image/jpeg;base64,${photo.base64}` });
-      setResultTone('success');
-      setResultMessage(`${result.fullName}: ${markLabel(result)} a las ${new Date(result.loggedAt).toLocaleTimeString()}`);
+      setFaceResult({
+        tone: 'success',
+        fullName: result.fullName,
+        label: markLabel(result),
+        time: new Date(result.loggedAt).toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' }),
+      });
       setKioskState('SUCCESS');
     } catch (err) {
       if (err instanceof ApiError) {
-        setResultTone('warning');
-        setResultMessage(err.message);
+        setFaceResult({ tone: 'warning', message: err.message });
         setKioskState('REJECTED');
       } else {
-        setResultTone('error');
-        setResultMessage((err as Error).message || 'No se pudo conectar con el servidor. Intenta de nuevo.');
+        setFaceResult({ tone: 'error', message: (err as Error).message || 'No se pudo conectar con el servidor. Intenta de nuevo.' });
         setKioskState('ERROR');
       }
     }
@@ -296,8 +339,7 @@ export default function KioskScreen({}: Props) {
         isProcessingRef.current = false;
         setIsProcessing(false);
         stableMatchRef.current = null;
-        setResultMessage(null);
-        setResultTone(null);
+        setFaceResult(null);
         setStatusDetail(null);
         if (isFocusedRef.current && !showPinMode) {
           setKioskState('READY');
@@ -352,7 +394,7 @@ export default function KioskScreen({}: Props) {
   // empleado, O PIN, cualquiera de los tres identifica (a peticion
   // explicita, ya no se exige cedula/codigo + PIN juntos). ----
   const [identifier, setIdentifier] = useState('');
-  const [pinMessage, setPinMessage] = useState<string | null>(null);
+  const [pinSuccess, setPinSuccess] = useState<MarkResult | null>(null);
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinLoading, setPinLoading] = useState(false);
   // Por defecto se digita con los numeros de la propia pantalla (cedula y
@@ -383,6 +425,10 @@ export default function KioskScreen({}: Props) {
     setPinError(null);
   }
 
+  function dismissPinSuccess() {
+    setPinSuccess(null);
+  }
+
   function toggleKeyboard() {
     Keyboard.dismiss();
     setLettersKeyboard((current) => !current);
@@ -404,7 +450,8 @@ export default function KioskScreen({}: Props) {
     Keyboard.dismiss(); // que el teclado no tape el resultado
     setPinLoading(true);
     setPinError(null);
-    setPinMessage(null);
+    setPinSuccess(null);
+    let succeeded = false;
     try {
       // Para registrar debe verse el rostro: el servidor lo busca en la foto y
       // lo compara con el rostro enrolado de quien digito su cedula/codigo.
@@ -418,9 +465,13 @@ export default function KioskScreen({}: Props) {
       ]);
       if (!photo?.base64) throw new Error('No se pudo tomar la foto. Mira a la camara e intenta de nuevo.');
       const result = await kioskClock({ ...coords, identifier: value, imageBase64: `data:image/jpeg;base64,${photo.base64}` });
-      setPinMessage(
-        `${result.fullName}: ${markLabel(result)} a las ${new Date(result.loggedAt).toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' })}`,
-      );
+      setPinSuccess({
+        tone: 'success',
+        fullName: result.fullName,
+        label: markLabel(result),
+        time: new Date(result.loggedAt).toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit' }),
+      });
+      succeeded = true;
       setIdentifier('');
     } catch (err) {
       setPinError((err as Error).message || 'No se pudo registrar. Intenta de nuevo.');
@@ -429,9 +480,9 @@ export default function KioskScreen({}: Props) {
       pinSubmittingRef.current = false;
       // El resultado no se queda pegado para la siguiente persona.
       pinResultTimeoutRef.current = setTimeout(() => {
-        setPinMessage(null);
+        setPinSuccess(null);
         setPinError(null);
-      }, PIN_RESULT_VISIBLE_MS);
+      }, succeeded ? PIN_SUCCESS_VISIBLE_MS : PIN_ERROR_VISIBLE_MS);
     }
   }
 
@@ -527,15 +578,6 @@ export default function KioskScreen({}: Props) {
           </View>
 
           <View style={styles.pinFooter}>
-            {/* Espacio reservado: el resultado aparece sin mover el teclado ni el boton. */}
-            <View style={styles.pinResultSlot}>
-              {pinMessage && (
-                <Text style={[styles.success, styles.pinSuccessStrong]} numberOfLines={2}>
-                  {pinMessage}
-                </Text>
-              )}
-            </View>
-
             <TouchableOpacity
               style={styles.submitCompact}
               onPress={submitPin}
@@ -573,19 +615,6 @@ export default function KioskScreen({}: Props) {
 
               <Text style={styles.statusLabel}>{STATUS_LABEL[kioskState]}</Text>
               {statusDetail && kioskState === 'DETECTING' && <Text style={styles.statusDetail}>{statusDetail}</Text>}
-              {resultMessage && (
-                <Text
-                  style={[
-                    styles.resultText,
-                    resultTone === 'success' && styles.success,
-                    resultTone === 'warning' && styles.warning,
-                    resultTone === 'error' && styles.error,
-                  ]}
-                >
-                  {resultMessage}
-                </Text>
-              )}
-
               <TouchableOpacity style={[styles.submit, isProcessing && styles.submitDisabled]} onPress={handleManualCapture} disabled={isProcessing}>
                 {kioskState === 'CAPTURING' || kioskState === 'PROCESSING' ? (
                   <ActivityIndicator color="white" />
@@ -597,23 +626,14 @@ export default function KioskScreen({}: Props) {
           )}
         </View>
       )}
-      {/* Los errores del registro salen como una alerta grande al centro de la
-          pantalla: imposible no verla. Se cierra con el boton o sola a los
-          pocos segundos, para que no le quede abierta a la siguiente persona. */}
-      <Modal visible={pinError !== null} transparent animationType="fade" statusBarTranslucent onRequestClose={dismissPinError}>
-        <View style={styles.alertBackdrop}>
-          <View style={styles.alertCard} accessibilityRole="alert">
-            <View style={styles.alertIcon}>
-              <Text style={styles.alertIconText}>!</Text>
-            </View>
-            <Text style={styles.alertTitle}>No se pudo registrar</Text>
-            <Text style={styles.alertMessage}>{pinError}</Text>
-            <TouchableOpacity style={styles.alertButton} onPress={dismissPinError}>
-              <Text style={styles.alertButtonText}>Entendido</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
+      {/* El resultado del registro (exitoso o fallido) sale como una ventana
+          grande al centro de la pantalla: imposible no verla. Se cierra con el
+          boton o sola a los pocos segundos, para que no le quede abierta a la
+          siguiente persona. */}
+      <ResultModal
+        result={pinError !== null ? { tone: 'error', message: pinError } : (pinSuccess ?? faceResult)}
+        onClose={pinError !== null ? dismissPinError : pinSuccess ? dismissPinSuccess : () => setFaceResult(null)}
+      />
     </SafeAreaView>
   );
 }
@@ -643,7 +663,6 @@ const styles = StyleSheet.create({
   camera: { width: '100%', height: '100%' },
   statusLabel: { fontSize: 16, fontWeight: '700', color: '#0f172a', marginTop: 12 },
   statusDetail: { fontSize: 12, color: '#475569', textAlign: 'center' },
-  resultText: { fontSize: 14, fontWeight: '600', textAlign: 'center', marginTop: 4 },
   errorBox: { alignItems: 'center', gap: 8 },
   error: { color: '#b91c1c', textAlign: 'center' },
   warning: { color: '#b45309', textAlign: 'center' },
@@ -707,14 +726,15 @@ const styles = StyleSheet.create({
   },
   pinFooter: { alignItems: 'center', gap: 4, width: '100%' },
   alertBackdrop: { flex: 1, backgroundColor: 'rgba(15, 23, 42, 0.6)', alignItems: 'center', justifyContent: 'center', padding: 24 },
-  alertCard: { width: '100%', maxWidth: 380, backgroundColor: 'white', borderRadius: 16, padding: 24, alignItems: 'center', gap: 10 },
-  alertIcon: { width: 56, height: 56, borderRadius: 28, backgroundColor: '#fee2e2', alignItems: 'center', justifyContent: 'center' },
-  alertIconText: { fontSize: 30, fontWeight: '800', color: '#b91c1c' },
-  alertTitle: { fontSize: 19, fontWeight: '800', color: '#0f172a', textAlign: 'center' },
-  alertMessage: { fontSize: 16, color: '#334155', textAlign: 'center', lineHeight: 22 },
-  alertButton: { marginTop: 8, backgroundColor: '#0f172a', paddingVertical: 14, borderRadius: 10, alignSelf: 'stretch', alignItems: 'center' },
-  alertButtonText: { color: 'white', fontWeight: '700', fontSize: 16 },
-  pinResultSlot: { minHeight: 36, justifyContent: 'center', paddingHorizontal: 8 },
-  pinSuccessStrong: { fontWeight: '700', fontSize: 15 },
+  alertCard: { width: '100%', maxWidth: 440, backgroundColor: 'white', borderRadius: 20, borderTopWidth: 10, paddingVertical: 28, paddingHorizontal: 24, alignItems: 'center', gap: 10 },
+  alertIcon: { width: 96, height: 96, borderRadius: 48, alignItems: 'center', justifyContent: 'center' },
+  alertIconText: { fontSize: 56, fontWeight: '800', lineHeight: 64 },
+  alertTitle: { fontSize: 26, fontWeight: '800', textAlign: 'center' },
+  alertName: { fontSize: 24, fontWeight: '800', color: '#0f172a', textAlign: 'center', marginTop: 4 },
+  alertAction: { fontSize: 19, fontWeight: '600', color: '#334155', textAlign: 'center' },
+  alertTime: { fontSize: 40, fontWeight: '800', color: '#0f172a', textAlign: 'center', letterSpacing: 1 },
+  alertMessage: { fontSize: 20, color: '#1e293b', textAlign: 'center', lineHeight: 28 },
+  alertButton: { marginTop: 10, paddingVertical: 16, borderRadius: 12, alignSelf: 'stretch', alignItems: 'center' },
+  alertButtonText: { color: 'white', fontWeight: '800', fontSize: 18 },
   submitCompact: { backgroundColor: '#0f172a', paddingVertical: 10, paddingHorizontal: 28, borderRadius: 8 },
 });
